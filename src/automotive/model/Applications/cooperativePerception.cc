@@ -32,8 +32,6 @@ namespace ns3
   NS_LOG_COMPONENT_DEFINE("cooperativePerception");
 
   NS_OBJECT_ENSURE_REGISTERED(cooperativePerception);
-
-
   TypeId
   cooperativePerception::GetTypeId (void)
   {
@@ -628,8 +626,5 @@ namespace ns3
   }
 
 }
-
-
-
 
 

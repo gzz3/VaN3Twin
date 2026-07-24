@@ -15,6 +15,7 @@
 // Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 //
 #include <string>
+#include <chrono>
 #include "OpenCDAClient.h"
 #include <unistd.h> // For usleep
 #include <fcntl.h>
@@ -632,7 +633,14 @@ namespace ns3
       carla::Boolean retval;
       google::protobuf::Empty empty;
       grpc::ClientContext clientContext;
+      //计时器
+      auto _t0 = std::chrono::steady_clock::now ();
       grpc::Status status = m_stub->ExecuteOneTimeStep(&clientContext, empty, &retval);
+      auto _t1 = std::chrono::steady_clock::now ();
+      std::cout << "[CARLA-STEP] t=" << Simulator::Now ().GetSeconds ()
+                << "s duration="
+                << std::chrono::duration_cast<std::chrono::milliseconds>(_t1 - _t0).count ()
+                << "ms" << std::endl;
 
       //if (status.ok())
       if(!status.ok())
@@ -798,7 +806,7 @@ OpenCDAClient::getWaypoint(Vector location)
       else {
           NS_FATAL_ERROR((std::string("OpenCDAClient::GetCarlaWaypoint() failed with error: " + std::string(status.error_message())).c_str()));
       }
-}
+  }
 
 carla::Waypoint
 OpenCDAClient::getNextWaypoint(Vector location) {
@@ -981,9 +989,7 @@ OpenCDAClient::getNextWaypoint(Vector location) {
         NS_FATAL_ERROR((std::string("OpenCDAClient::GetManagedCAVsIds() failed with error: " + std::string(status.error_message())).c_str()));
     }
     return actorIds;
-
-  }
-
+}
   std::vector<int>
   OpenCDAClient::getManagedConnectedIds()
   {
@@ -1010,4 +1016,3 @@ OpenCDAClient::getNextWaypoint(Vector location) {
   }
 
 }
-

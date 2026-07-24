@@ -1,16 +1,24 @@
 {
-"C_Cpp.intelliSenseEngine": "disabled",
-"clangd.arguments": [
-  "--compile-commands-dir=cmake-build-debug",
-  "--background-index"
-],
-"cmake.debugConfig": {
-    "args": [
-        "--sumo-gui=true"
-    ],
-    "env": {
-        "DISPLAY": "",
-        "LIBGL_ALWAYS_INDIRECT": "1",
-    }
-},
+"cmake.generator": "Ninja",
+  "cmake.configureArgs": [
+    "-DCMAKE_BUILD_TYPE=Debug",
+    "-DNS3_WARNINGS_AS_ERRORS=OFF",
+    "-DNS3_EXAMPLES=ON"
+  ],
+  "cmake.buildArgs": [
+    "-j",
+    "8"
+  ],
+  "cmake.debugConfig": {
+    "cwd": "${workspaceFolder}"
+  },
+  "clangd.arguments": [
+    "--background-index",
+    "--compile-commands-dir=${workspaceFolder}/cmake-cache"
+  ],
+  "files.associations": {
+    "*.tcc": "cpp"
+  },
+  "C_Cpp.intelliSenseEngine": "disabled"
+
 }
