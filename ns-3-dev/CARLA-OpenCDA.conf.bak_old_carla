@@ -1,0 +1,3 @@
+CARLA_HOME=/home/v2x/CARLA_0.9.12
+OpenCDA_HOME=/home/v2x/OpenCDA
+Python_Interpreter=/home/v2x/miniconda3/envs/msvan3t_carla/bin/python3
