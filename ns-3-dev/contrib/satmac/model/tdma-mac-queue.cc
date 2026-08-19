@@ -31,6 +31,7 @@
 #include "ns3/simulator.h"
 #include "ns3/uinteger.h"
 #include "ns3/log.h"
+#include "ns3/AperiodicTag.h"
 #include "ns3/tdma-mac-queue.h"
 
 using namespace std;
@@ -194,6 +195,84 @@ TdmaMacQueue::Peek (WifiMacHeader *hdr)
       return i.packet;
     }
   return 0;
+}
+
+TdmaMacQueue::PacketQueueI
+TdmaMacQueue::GetTdmaTransmissionIterator (void)
+{
+  AperiodicTag aperiodicTag;
+  uint32_t skippedAperiodic = 0;
+  for (PacketQueueI i = m_queue.begin (); i != m_queue.end (); ++i)
+    {
+      if (!i->packet->PeekPacketTag (aperiodicTag))
+        {
+          NS_LOG_DEBUG ("[TdmaPrioritySelect] selected=periodic skippedAperiodic="
+                        << skippedAperiodic);
+          return i;
+        }
+      ++skippedAperiodic;
+    }
+  NS_LOG_DEBUG ("[TdmaPrioritySelect] selected=aperiodic skippedAperiodic="
+                << skippedAperiodic);
+  return m_queue.begin ();
+}
+
+Ptr<const Packet>
+TdmaMacQueue::PeekForTdmaTransmission (WifiMacHeader *hdr)
+{
+  Cleanup ();
+  if (m_queue.empty ())
+    {
+      return 0;
+    }
+
+  PacketQueueI i = GetTdmaTransmissionIterator ();
+  *hdr = i->hdr;
+  return i->packet;
+}
+
+Ptr<const Packet>
+TdmaMacQueue::DequeueForTdmaTransmission (WifiMacHeader *hdr)
+{
+  Cleanup ();
+  if (m_queue.empty ())
+    {
+      return 0;
+    }
+
+  PacketQueueI i = GetTdmaTransmissionIterator ();
+  Ptr<const Packet> packet = i->packet;
+  *hdr = i->hdr;
+  m_queue.erase (i);
+  --m_size;
+  NS_LOG_DEBUG ("Dequeued TDMA transmission packet of size: " << packet->GetSize ());
+  return packet;
+}
+
+bool
+TdmaMacQueue::HasAperiodicPacket (uint32_t *inspectedPackets)
+{
+  Cleanup ();
+  uint32_t inspected = 0;
+  AperiodicTag aperiodicTag;
+  for (PacketQueueI i = m_queue.begin (); i != m_queue.end (); ++i)
+    {
+      ++inspected;
+      if (i->packet->PeekPacketTag (aperiodicTag))
+        {
+          if (inspectedPackets != 0)
+            {
+              *inspectedPackets = inspected;
+            }
+          return true;
+        }
+    }
+
+  if (inspectedPackets != 0)
+    {
+      *inspectedPackets = inspected;
+    }
+  return false;
 }
 
 bool

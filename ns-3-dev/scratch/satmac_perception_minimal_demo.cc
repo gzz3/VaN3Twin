@@ -18,56 +18,6 @@ NS_LOG_COMPONENT_DEFINE ("SatmacPerceptionMinimalDemo");
 namespace
 {
 
-std::string
-FormatSlotReservation (const slot_reservation& r)
-{
-  if (!r.active)
-    {
-      return "slot=-1";
-    }
-
-  if (r.start_slot == r.end_slot)
-    {
-      return "slot=" + std::to_string (r.start_slot);
-    }
-
-  return "slotRange=[" + std::to_string (r.start_slot) + "," + std::to_string (r.end_slot) + "]";
-}
-
-const char*
-PerceptionStateName (PerceptionState state)
-{
-  switch (state)
-    {
-    case PERCEPTION_IDLE:
-      return "IDLE";
-    case PERCEPTION_PENDING:
-      return "PENDING";
-    case PERCEPTION_RESERVED:
-      return "RESERVED";
-    case PERCEPTION_EXECUTING:
-      return "EXECUTING";
-    default:
-      return "UNKNOWN";
-    }
-}
-
-const char*
-TaskTypeName (TaskType taskType)
-{
-  switch (taskType)
-    {
-    case TASK_TYPE_NONE:
-      return "NONE";
-    case TASK_TYPE_COMMUNICATION:
-      return "COMM";
-    case TASK_TYPE_PERCEPTION:
-      return "SENS";
-    default:
-      return "UNKNOWN";
-    }
-}
-
 void
 OnPerceptionRead (int nodeId, Time now)
 {
@@ -81,7 +31,7 @@ GetSatmac (Ptr<Node> node)
 {
   Ptr<WifiNetDevice> wifi = DynamicCast<WifiNetDevice> (node->GetDevice (0));
   Ptr<OcbWifiMac> mac = wifi ? DynamicCast<OcbWifiMac> (wifi->GetMac ()) : nullptr;
-  return mac ? mac->GetTdmaObject () : nullptr;
+  return mac ? DynamicCast<TdmaSatmac> (mac->GetTdmaObject ()) : nullptr;
 }
 
 void
@@ -97,62 +47,29 @@ TriggerPerception (Ptr<TdmaSatmac> satmac, int nodeId)
             << " ms node=" << nodeId << " request perception" << std::endl;
   bool accepted = satmac->RequestPerception ();
 
-  const slot_reservation& r = satmac->GetSlotReservation ();
   std::cout << "[DEMO] t=" << Simulator::Now ().GetMilliSeconds ()
             << " ms node=" << nodeId
             << " requestResult=" << (accepted ? "accepted" : "rejected")
-            << " after request taskType=" << TaskTypeName (satmac->getTaskType ())
-            << " perceptionState=" << PerceptionStateName (satmac->getPerceptionState ())
-            << " active=" << r.active
-            << " owner=" << r.owner_sti
-            << " " << FormatSlotReservation (r)
-            << " usage=" << static_cast<int> (r.usage_type)
+            << " queueDepth=" << satmac->GetPerceptionQueueDepth ()
             << std::endl;
 }
 
 void
-TriggerCommunication (Ptr<TdmaSatmac> satmac, int nodeId)
-{
-  if (!satmac)
-    {
-      std::cout << "[DEMO] node=" << nodeId << " no SATMAC object" << std::endl;
-      return;
-    }
-
-  std::cout << "[DEMO] t=" << Simulator::Now ().GetMilliSeconds ()
-            << " ms node=" << nodeId << " request communication" << std::endl;
-  bool accepted = satmac->RequestCommunication ();
-
-  const slot_reservation& r = satmac->GetSlotReservation ();
-  std::cout << "[DEMO] t=" << Simulator::Now ().GetMilliSeconds ()
-            << " ms node=" << nodeId
-            << " requestResult=" << (accepted ? "accepted" : "rejected")
-            << " after request taskType=" << TaskTypeName (satmac->getTaskType ())
-            << " perceptionState=" << PerceptionStateName (satmac->getPerceptionState ())
-            << " active=" << r.active
-            << " owner=" << r.owner_sti
-            << " " << FormatSlotReservation (r)
-            << " usage=" << static_cast<int> (r.usage_type)
-            << std::endl;
-}
-
-void
-PrintReservation (Ptr<TdmaSatmac> satmac, int nodeId)
+PrintPerceptionStats (Ptr<TdmaSatmac> satmac, int nodeId)
 {
   if (!satmac)
     {
       return;
     }
 
-  const slot_reservation& r = satmac->GetSlotReservation ();
   std::cout << "[STATE] t=" << Simulator::Now ().GetMilliSeconds ()
             << " ms node=" << nodeId
-            << " perceptionState=" << PerceptionStateName (satmac->getPerceptionState ())
-            << " taskType=" << TaskTypeName (satmac->getTaskType ())
-            << " active=" << r.active
-            << " owner=" << r.owner_sti
-            << " " << FormatSlotReservation (r)
-            << " usage=" << static_cast<int> (r.usage_type)
+            << " requests=" << satmac->GetPerceptionRequestCount ()
+            << " accepted=" << satmac->GetPerceptionAcceptCount ()
+            << " executed=" << satmac->GetPerceptionExecuteCount ()
+            << " queueDepth=" << satmac->GetPerceptionQueueDepth ()
+            << " droppedFull=" << satmac->GetPerceptionDropQueueFullCount ()
+            << " droppedTimeout=" << satmac->GetPerceptionDropTimeoutCount ()
             << std::endl;
 }
 
@@ -195,7 +112,8 @@ main (int argc, char* argv[])
     {
       Ptr<WifiNetDevice> wifiDev = DynamicCast<WifiNetDevice> (devices.Get (i));
       Ptr<OcbWifiMac> ocbMac = wifiDev ? DynamicCast<OcbWifiMac> (wifiDev->GetMac ()) : nullptr;
-      Ptr<TdmaSatmac> satmac = ocbMac ? ocbMac->GetTdmaObject () : nullptr;
+      Ptr<TdmaSatmac> satmac =
+        ocbMac ? DynamicCast<TdmaSatmac> (ocbMac->GetTdmaObject ()) : nullptr;
       if (!satmac)
         {
           std::cout << "[INIT] node=" << i << " failed to get SATMAC" << std::endl;
@@ -219,13 +137,10 @@ main (int argc, char* argv[])
 
   Simulator::Schedule (MilliSeconds (5), &TriggerPerception, satmac1, 1);
   Simulator::Schedule (MilliSeconds (60), &TriggerPerception, satmac2, 2);
-  Simulator::Schedule (MilliSeconds (20), &TriggerCommunication, satmac1, 1);
-  Simulator::Schedule (MilliSeconds (10), &PrintReservation, satmac1, 1);
-  Simulator::Schedule (MilliSeconds (10), &PrintReservation, satmac2, 2);
-  Simulator::Schedule (MilliSeconds (25), &PrintReservation, satmac1, 1);
-  Simulator::Schedule (MilliSeconds (25), &PrintReservation, satmac2, 2);
-  Simulator::Schedule (MilliSeconds (70), &PrintReservation, satmac1, 1);
-  Simulator::Schedule (MilliSeconds (70), &PrintReservation, satmac2, 2);
+  Simulator::Schedule (MilliSeconds (10), &PrintPerceptionStats, satmac1, 1);
+  Simulator::Schedule (MilliSeconds (10), &PrintPerceptionStats, satmac2, 2);
+  Simulator::Schedule (MilliSeconds (70), &PrintPerceptionStats, satmac1, 1);
+  Simulator::Schedule (MilliSeconds (70), &PrintPerceptionStats, satmac2, 2);
 
   Simulator::Stop (Seconds (simTime));
   Simulator::Run ();

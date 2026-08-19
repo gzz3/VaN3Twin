@@ -182,7 +182,7 @@ public:
   /**
    */
   void SetDataRate (DataRate bps);
-  void SetWifiDownCallback (Callback<void, Ptr<Packet>, WifiMacHeader> downCallback);
+  void SetWifiDownCallback (Callback<bool, Ptr<Packet>, WifiMacHeader> downCallback);
   void SetWifiTxTimeCallback (Callback<Time, Ptr<const Packet>, const WifiMacHeader&> txTimeCallback);
 
   /**
@@ -421,7 +421,7 @@ private:
 
 
   Callback<void, Ptr<Packet>, const WifiMacHeader*> m_upCallback;
-  Callback<void, Ptr<Packet>, WifiMacHeader> m_wifiDownCallback;
+  Callback<bool, Ptr<Packet>, WifiMacHeader> m_wifiDownCallback;
   Callback<Time, Ptr<const Packet>, const WifiMacHeader&> m_wifiTxTimeCallback;
   Callback<bool,uint32_t> m_queueStart;
   Callback<bool,uint32_t> m_queueStop;
@@ -450,6 +450,7 @@ private:
   uint32_t m_tdmaInterFrameTime;
   uint32_t m_slotRemainTime;
   uint64_t m_lastpktUsedTime;
+  Time m_fiToDataDelay;
 
 ///////////////////////////////////////////////
 // SATMAC
@@ -604,13 +605,16 @@ private:
 
 	/*时隙组调度*/
 	EventId slotgroupHandlerEvent;
+	EventId slotGroupOperationEvent;
+	EventId slotGroupEndEvent;
+	uint64_t slotGroupWindowGeneration;
 	void slotgroupHandler();
 	void SlotGroupStart();
-	void SlotGroupEnd();
+	void SlotGroupEnd(uint64_t windowGeneration);
 	EventId midSlotListeningEvent;
 	void StartMidSlotListening();
 	void MidSlotListening();
-	void ExecuteSlotGroupOperations(int maxFreeSlots, int startSlot, int endSlot);
+	void ExecuteSlotGroupOperations();
 
 	int GetGeohash();
 	int determine_SG();

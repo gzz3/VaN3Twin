@@ -120,7 +120,6 @@ gitignorer.sh
 /examples/
 /log/
 /patch/
-/scratch/
 /utils/
 /waf-tools/
 /CHANGES.html
@@ -397,3 +396,18 @@ distance_rssi_int_extra.csv
 VAM_metrics.csv
 src/automotive/examples/v2v-student-application-80211p-denm.cc
 .vscode/*
+
+# 本地实验输出与构建产物，按 PROJECT_HANDOFF.md 第 11 节说明不入版本库
+/ns-3-dev/channel_utilization_run*.txt
+/ns-3-dev/log_deltatime_bsm.txt
+/ns-3-dev/log_deltatime_aper.txt
+/ns-3-dev/log_simtime_v2x.csv
+/ns-3-dev/lpf-output.txt
+
+# 本地构建与缓存
+/ns-3-dev/.cache/
+/ns-3-dev/build/
+/ns-3-dev/cmake-cache/
+/ns-3-dev/.devtools/
+/ns-3-dev/ns3-env.sh
+/ns-3-dev/ns3

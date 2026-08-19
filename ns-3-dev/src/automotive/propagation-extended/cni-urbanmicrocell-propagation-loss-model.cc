@@ -20,6 +20,7 @@
  */
 
 #include "ns3/log.h"
+#include "ns3/boolean.h"
 #include "ns3/double.h"
 #include "ns3/enum.h"
 #include "ns3/mobility-model.h"
@@ -44,6 +45,11 @@ CniUrbanmicrocellPropagationLossModel::GetTypeId (void)
                     DoubleValue (5900e6),
                     MakeDoubleAccessor (&CniUrbanmicrocellPropagationLossModel::m_frequency),
                     MakeDoubleChecker<double> ())
+    .AddAttribute ("LosEnabled",
+                    "Force line-of-sight propagation when enabled",
+                    BooleanValue (false),
+                    MakeBooleanAccessor (&CniUrbanmicrocellPropagationLossModel::m_isLosEnabled),
+                    MakeBooleanChecker ())
     ;
 
   return tid;
@@ -57,7 +63,9 @@ CniUrbanmicrocellPropagationLossModel::SetFrequency (double freq)
 
 
 CniUrbanmicrocellPropagationLossModel::CniUrbanmicrocellPropagationLossModel ()
-  : PropagationLossModel ()
+  : PropagationLossModel (),
+    m_frequency (5900e6),
+    m_isLosEnabled (false)
 { 
   m_rand = CreateObject<UniformRandomVariable> ();
 }

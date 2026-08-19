@@ -325,6 +325,7 @@ TdmaSatmac::TdmaSatmac ()
   perception_drop_timeout_count_ = 0;
   perception_total_wait_time_ = Seconds (0);
   m_hasExplicitSlotGroupConfig = false;
+  slotGroupWindowGeneration = 0;
   TdmaMac::DoInitialize ();
 }
 
@@ -486,7 +487,10 @@ TdmaSatmac::Start (void)
     }
   total_slot_count_ = 0;
   slot_count_ = 0;
-  slot_num_ = (slot_count_+1)% m_frame_len; //slot_num_初始化为当前的下一个时隙。
+  // Match the original lahmac SATMAC startup semantics: all nodes use slot 1
+  // as the initial state-machine trigger, before determine_BCH() selects the
+  // actual broadcast-channel slot.
+  slot_num_ = (slot_count_ + 1) % m_frame_len;
 
   global_psf = 0;
   collected_fi_ = new Frame_info(512);
@@ -520,7 +524,10 @@ TdmaSatmac::Start (void)
 //  std::cout<<"Start time:" << Simulator::Now().GetMicroSeconds() << "ID: " << this->GetGlobalSti() << std::endl;
 //NanoSeconds
 
-  //m_start_delay_frames = 0;
+  // Start all nodes immediately.  This field is read by both the FI receive
+  // path and the slot state machine, so leaving it uninitialized makes node
+  // startup depend on process memory layout.
+  m_start_delay_frames = 0;
   //m_start_delay_frames = m_uniformRandomVariable->GetInteger(0,10);
   int starttime = 1;
   location_initialed_ = false;
@@ -533,6 +540,7 @@ TdmaSatmac::Start (void)
   slot_group_length = 4;
   total_slot_group_count = 0;
   slot_group_count = 0;//当前时隙组index
+  slotGroupWindowGeneration = 0;
   isNeedSg = 0;
   RefreshRunConfig ();
   isNeed_adj_Sg = 0;
@@ -707,6 +715,22 @@ TdmaSatmac::ExecutePendingPerceptionRequest (void)
 void
 TdmaSatmac::DoDispose (void)
 {
+  if (slotgroupHandlerEvent.IsRunning ())
+    {
+      Simulator::Cancel (slotgroupHandlerEvent);
+    }
+  if (slotGroupOperationEvent.IsRunning ())
+    {
+      Simulator::Cancel (slotGroupOperationEvent);
+    }
+  if (slotGroupEndEvent.IsRunning ())
+    {
+      Simulator::Cancel (slotGroupEndEvent);
+    }
+  if (midSlotListeningEvent.IsRunning ())
+    {
+      Simulator::Cancel (midSlotListeningEvent);
+    }
   m_low->Dispose ();
   m_low = 0;
   m_device = 0;
@@ -901,7 +925,7 @@ TdmaSatmac::GetDataRate (void) const
 }
 
 void
-TdmaSatmac::SetWifiDownCallback (Callback<void, Ptr<Packet>, WifiMacHeader> downCallback)
+TdmaSatmac::SetWifiDownCallback (Callback<bool, Ptr<Packet>, WifiMacHeader> downCallback)
 {
   m_wifiDownCallback = downCallback;
 }
@@ -1937,7 +1961,7 @@ void TdmaSatmac::adjFrameLen()
 			free_count_ehs++;
 	}
 	//TODO
-	bool slotGroupUsed;
+	bool slotGroupUsed = false;
 	for(int i =0; i < m_frame_len / slot_group_length; i++)
 	{
 		if(m_sg_info[i].sg_busy != SLOT_GROUP_FREE)
@@ -2047,10 +2071,15 @@ void TdmaSatmac::generate_send_FI_packet(){
 	}
 
 	Time packetTransmissionTime = CalculateTxTime (p, wifihdr);
-	m_slotRemainTime = m_slotTime - packetTransmissionTime.GetMicroSeconds ();
+	// Preserve the FI-to-data protection interval used by the original
+	// WifiMacLow implementation.  Without it, a data MPDU can reach a receiver
+	// while a same-slot FI is still completing reception/preamble processing.
+	m_fiToDataDelay = packetTransmissionTime + NanoSeconds (3200);
+	NS_ASSERT_MSG(m_fiToDataDelay < MicroSeconds (m_slotTime),
+	              "FATAL: cannot transmit FI and protection interval.");
+	m_slotRemainTime = m_slotTime - m_fiToDataDelay.GetMicroSeconds ();
 
 	NS_LOG_DEBUG ("FI TransmissionTime(microSeconds): " << packetTransmissionTime.GetMicroSeconds () << "usec");
-	NS_ASSERT_MSG(packetTransmissionTime < MicroSeconds (m_slotTime), "FATAL: cannot transmit FI.");
 
 	if (!m_wifiDownCallback.IsNull ())
 	{
@@ -2090,7 +2119,10 @@ void TdmaSatmac::WaitWifiState()
   {
         if (!m_wifiDownCallback.IsNull ())
         {
-            m_wifiDownCallback (packet, header);
+            if (!m_wifiDownCallback (packet, header))
+              {
+                NS_LOG_WARN ("TDMA SGI transmission was rejected by the Wi-Fi MAC");
+              }
             return;
         }
 		m_low->StartTransmission (packet, &header);
@@ -2100,14 +2132,23 @@ void TdmaSatmac::WaitWifiState()
 void
 TdmaSatmac::SendFiDown (Ptr<Packet> packet, WifiMacHeader header)
 {
+  bool transmitted = true;
   if (!m_wifiDownCallback.IsNull ())
     {
-      m_wifiDownCallback (packet, header);
+      transmitted = m_wifiDownCallback (packet, header);
     }
   else
     {
       m_low->StartTransmission (packet, &header);
     }
+
+  if (!transmitted)
+    {
+      NS_LOG_WARN ("TDMA FI transmission was rejected by the Wi-Fi MAC");
+      NotifyTxDrop (packet);
+      return;
+    }
+
   NotifyTx (packet);
   switch (this->node_state_)
     {
@@ -2115,7 +2156,7 @@ TdmaSatmac::SendFiDown (Ptr<Packet> packet, WifiMacHeader header)
     case NODE_WORK_ADJ:
       if (!m_wifiDownCallback.IsNull ())
         {
-          Simulator::Schedule (MicroSeconds (m_lastpktUsedTime),
+          Simulator::Schedule (m_fiToDataDelay,
                                &TdmaSatmac::StartTransmission,
                                this,
                                m_slotRemainTime);
@@ -2152,7 +2193,7 @@ TdmaSatmac::StartTransmission (uint64_t transmissionTimeUs)
   //printf("I'm node %d, I start send data pkt\n",global_sti);
 
   WifiMacHeader header;
-  Ptr<const Packet> peekPacket = m_queue->Peek (&header);
+  Ptr<const Packet> peekPacket = m_queue->PeekForTdmaTransmission (&header);
 
   Time packetTransmissionTime = CalculateTxTime (peekPacket, header);
   m_lastpktUsedTime = packetTransmissionTime.GetMicroSeconds();
@@ -2173,7 +2214,7 @@ TdmaSatmac::StartTransmission (uint64_t transmissionTimeUs)
               uint32_t delta = Simulator::Now ().GetMicroSeconds () - tag.getSendingTimeUs ();
               if (delta > 100000)
                 {
-                  m_queue->Dequeue (&header);
+                  m_queue->DequeueForTdmaTransmission (&header);
                 }
             }
           NS_LOG_DEBUG ("Packet takes more time to transmit than the slot allotted. Will send in next slot");
@@ -2197,17 +2238,29 @@ void
 TdmaSatmac::SendPacketDown (Time remainingTime)
 {
   WifiMacHeader header;
-  Ptr<const Packet> packet = m_queue->Dequeue (&header);
+  Ptr<const Packet> packet = m_queue->PeekForTdmaTransmission (&header);
+  NS_ASSERT_MSG (packet, "TDMA queue became empty before transmission");
   //std::cout<<this->getNodePtr()->GetId()<<" Time:  "<<Simulator::Now().GetMicroSeconds()<<std::endl;
   if (!m_wifiDownCallback.IsNull ())
     {
       header.SetDuration (MicroSeconds (m_lastpktUsedTime));
-      m_wifiDownCallback (packet->Copy (), header);
+      if (!m_wifiDownCallback (packet->Copy (), header))
+        {
+          NS_LOG_WARN ("TDMA data transmission was rejected by the Wi-Fi MAC; "
+                       "keeping the packet for the next owned slot");
+          return;
+        }
     }
   else
     {
       m_low->StartTransmission (packet, &header);
     }
+
+  WifiMacHeader dequeuedHeader;
+  Ptr<const Packet> dequeuedPacket =
+    m_queue->DequeueForTdmaTransmission (&dequeuedHeader);
+  NS_ASSERT_MSG (dequeuedPacket == packet,
+                 "TDMA queue head changed while starting a transmission");
 //  TxQueueStart (0);
   NotifyTx (packet);
 //  TxQueueStart (0);
@@ -2427,7 +2480,10 @@ TdmaSatmac::slotHandler ()
 		  adj_count_total_ = 0;
 		  last_log_time_ = Simulator::Now();
 		  no_avalible_count_ = 0;
-		  backoff_frame_num_ = 0;
+			  // Stagger only the initial BCH acquisition by 0--10 complete frames.
+			  // The node remains in LISTEN and continues collecting FI during this
+			  // backoff; the common TDMA slot grid and steady-state logic are unchanged.
+			  backoff_frame_num_ = m_uniformRandomVariable->GetInteger (0, 10);
 		  return;
 	  case NODE_LISTEN:
 		  g_nodeListenStateCount++;
@@ -2828,7 +2884,6 @@ void TdmaSatmac::slotgroupHandler()
         int maxFreeSlots = 0;
         int currentFreeSlots = 0;
         int startSlot = -1;
-        int endSlot = -1;
         const int TOTAL_SLOTS_TO_CHECK = 4;
 
         for (uint32_t i = slot_count_; i < slot_count_ + TOTAL_SLOTS_TO_CHECK; ++i)
@@ -2841,7 +2896,6 @@ void TdmaSatmac::slotgroupHandler()
                 {
                     maxFreeSlots = currentFreeSlots;
                     startSlot = i - maxFreeSlots + 1;
-                    endSlot = i;
                 }
             }
             else
@@ -2860,8 +2914,6 @@ void TdmaSatmac::slotgroupHandler()
 		// 			   <<" slot_count_ "<<slot_count_
 		// 			   <<" m_frame_len "<<m_frame_len<<std::endl;
                SlotGroupStart();
-               StartMidSlotListening();
-               Simulator::Schedule(GetSlotTime() * (maxFreeSlots - 1) - NanoSeconds(1), &TdmaSatmac::SlotGroupEnd, this);
     	   }
     	   else
     	   {
@@ -2869,20 +2921,22 @@ void TdmaSatmac::slotgroupHandler()
 			   if(timeToStartSlot.IsNegative()){
 				std::cout<<"timeToStartSlot1="<<timeToStartSlot<<std::endl;
 			   }
-    	       Simulator::Schedule(timeToStartSlot, &TdmaSatmac::ExecuteSlotGroupOperations, this, maxFreeSlots, startSlot, endSlot);
+	       if (slotGroupOperationEvent.IsRunning())
+	       {
+	           Simulator::Cancel(slotGroupOperationEvent);
+	       }
+	       slotGroupOperationEvent = Simulator::Schedule(timeToStartSlot,
+	                                                     &TdmaSatmac::ExecuteSlotGroupOperations,
+	                                                     this);
     	   }
 
        }
     }
 }
 
-void TdmaSatmac::ExecuteSlotGroupOperations(int maxFreeSlots, int startSlot, int endSlot)
+void TdmaSatmac::ExecuteSlotGroupOperations()
 {
-//    std::cout<<"Node: "<<getNodePtr()->GetId()<<" Use Slot Group: "<<m_slot_group
-//		   <<" startSlot: "<<startSlot<<" endSlot: "<<endSlot<<std::endl;
     SlotGroupStart();
-    StartMidSlotListening();
-    Simulator::Schedule(GetSlotTime() * (maxFreeSlots - 1) - NanoSeconds(1), &TdmaSatmac::SlotGroupEnd, this);
 }
 
 
@@ -2890,11 +2944,20 @@ void TdmaSatmac::SlotGroupStart()
 {
     NS_LOG_FUNCTION(this << "Slot group start: " << slot_group_count);
     g_slotGroupStartCount++;
-    std::cout << "[DBG][SlotGroupStart] node=" << this->getNodePtr ()->GetId ()
-              << " nowUs=" << Simulator::Now ().GetMicroSeconds ()
-              << " slot_group_count=" << slot_group_count
-              << " slot_count_=" << slot_count_
-              << std::endl;
+    NS_LOG_DEBUG ("[SlotGroupStart] node=" << this->getNodePtr ()->GetId ()
+                  << " nowUs=" << Simulator::Now ().GetMicroSeconds ()
+                  << " slot_group_count=" << slot_group_count
+                  << " slot_count_=" << slot_count_);
+
+    // This callback can have been scheduled a few slots earlier.  Do not let
+    // an operation that became obsolete after an SG release/reselection open
+    // a CSMA window for a group the node no longer owns.
+    if (!slotgroup_ena || m_slot_group < 0 || slot_group_count != m_slot_group)
+    {
+        NS_LOG_DEBUG("Ignore obsolete slot-group start for node "
+                     << this->getNodePtr()->GetId());
+        return;
+    }
 
     // TODO: 切至CSMA之前，再次检查本地信息
     // 检查当前的slot_count_是否等于startSlot
@@ -2902,8 +2965,6 @@ void TdmaSatmac::SlotGroupStart()
     int maxFreeSlots = 0;
     int currentFreeSlots = 0;
     int startSlot = -1;
-    int endSlot = -1;
-    const int TOTAL_SLOTS_TO_CHECK = 4;
     
     // 计算当前时隙组的结束边界
     int currentSlotGroupEnd = (slot_group_count + 1) * slot_group_length - 1;
@@ -2918,7 +2979,6 @@ void TdmaSatmac::SlotGroupStart()
             {
                 maxFreeSlots = currentFreeSlots;
                 startSlot = i - maxFreeSlots + 1;
-                endSlot = i;
             }
         }
         else
@@ -2944,8 +3004,13 @@ void TdmaSatmac::SlotGroupStart()
 		if(timeToStartSlot.IsNegative()){
 			std::cout<<"timeToStartSlot2="<<timeToStartSlot<<std::endl;
 		}
-        Simulator::Schedule(timeToStartSlot, &TdmaSatmac::ExecuteSlotGroupOperations, 
-                          this, maxFreeSlots, startSlot, endSlot);
+        if (slotGroupOperationEvent.IsRunning())
+        {
+            Simulator::Cancel(slotGroupOperationEvent);
+        }
+        slotGroupOperationEvent = Simulator::Schedule(timeToStartSlot,
+                                                       &TdmaSatmac::ExecuteSlotGroupOperations,
+                                                       this);
         return;
     }
 
@@ -2953,20 +3018,39 @@ void TdmaSatmac::SlotGroupStart()
     if (macCtrler)
     {
         Ptr<WifiNetDevice> csma = DynamicCast<WifiNetDevice> (this->getNodePtr ()->GetDevice (1));
-        std::cout << "[DBG][SlotGroupStart] switch-to-csma node=" << this->getNodePtr ()->GetId ()
-                  << " nowUs=" << Simulator::Now ().GetMicroSeconds ()
-                  << " csma=" << csma
-                  << std::endl;
+        NS_LOG_DEBUG ("[SlotGroupStart] switch-to-csma node=" << this->getNodePtr ()->GetId ()
+                      << " nowUs=" << Simulator::Now ().GetMicroSeconds ()
+                      << " csma=" << csma);
         /*std::cout << "[SWITCH-TO-CSMA] node=" << this->getNodePtr ()->GetId ()
 					<< " now=" << Simulator::Now ().GetMilliSeconds ()
 					<< "ms" << std::endl;*/
 		macCtrler->SwitchToDevice (csma);
     }
 
-	if((GetSlotTime() * (maxFreeSlots - 1) - NanoSeconds(1)).IsNegative()){
-		std::cout<<"GetSlotTime() * (maxFreeSlots - 1) - NanoSeconds(1)="<<GetSlotTime() * (maxFreeSlots - 1) - NanoSeconds(1)<<std::endl;
+	Time windowDuration = GetSlotTime() * (maxFreeSlots - 1) - NanoSeconds(1);
+	if (windowDuration.IsNegative())
+	{
+		NS_LOG_WARN("Invalid slot-group window duration " << windowDuration);
+		return;
 	}
-	Simulator::Schedule(GetSlotTime() * (maxFreeSlots - 1) - NanoSeconds(1), &TdmaSatmac::SlotGroupEnd, this);
+
+	// A CSMA window owns exactly one end event.  Cancelling the old event and
+	// carrying a generation number also prevents a stale callback from a
+	// previous window from switching the node back to TDMA.
+	if (slotGroupEndEvent.IsRunning())
+	{
+		Simulator::Cancel(slotGroupEndEvent);
+	}
+	if (midSlotListeningEvent.IsRunning())
+	{
+		Simulator::Cancel(midSlotListeningEvent);
+	}
+	++slotGroupWindowGeneration;
+	StartMidSlotListening();
+	slotGroupEndEvent = Simulator::Schedule(windowDuration,
+	                                        &TdmaSatmac::SlotGroupEnd,
+	                                        this,
+	                                        slotGroupWindowGeneration);
 }
 
 void TdmaSatmac::StartMidSlotListening()
@@ -2987,8 +3071,14 @@ void TdmaSatmac::MidSlotListening()
     midSlotListeningEvent = Simulator::Schedule(Seconds(GetSlotTime().GetDouble() * 1), &TdmaSatmac::MidSlotListening, this);
 }
 
-void TdmaSatmac::SlotGroupEnd()
+void TdmaSatmac::SlotGroupEnd(uint64_t windowGeneration)
 {
+    if (windowGeneration != slotGroupWindowGeneration)
+    {
+        NS_LOG_DEBUG("Ignore stale slot-group end event generation="
+                     << windowGeneration << " current=" << slotGroupWindowGeneration);
+        return;
+    }
     NS_LOG_FUNCTION(this << "Slot group end: " << slot_group_count);
     //std::cout<<"SlotGroupEnd:"<<Simulator::Now().GetMilliSeconds()<<std::endl;
     // 停止中间时间的监听操作
@@ -3201,36 +3291,17 @@ void TdmaSatmac::merge_sgi(SlotGroupTag recv_sgi_tag)
 void TdmaSatmac::CheckIsNeedSG()
 {
     g_checkIsNeedSgCallCount++;
-    WifiMacHeader header;
-    AperiodicTag aperiodicTag;
-    std::vector<std::pair<Ptr<const Packet>, WifiMacHeader>> tempQueue;
-    isNeedSg = false;
     uint32_t inspectedPackets = 0;
-    // 逐个出队，检查每个数据包
-    while (!m_queue->IsEmpty())
+    isNeedSg = m_queue->HasAperiodicPacket(&inspectedPackets);
+    if (isNeedSg)
     {
-        Ptr<const Packet> packet = m_queue->Dequeue(&header);
-        inspectedPackets++;
-        tempQueue.push_back(std::make_pair(packet, header));  // 保存出队的数据包
-
-        if (packet->PeekPacketTag(aperiodicTag))
-        {
-            isNeedSg = true;  // 找到带有 AperiodicTag 的数据包
-            g_checkIsNeedSgTrueCount++;
-            break;
-        }
+        g_checkIsNeedSgTrueCount++;
     }
-    // 将所有数据包重新入队
-    for (auto& item : tempQueue)
-    {
-        m_queue->Enqueue(item.first, item.second);  // 重新入队
-    }
-    std::cout << "[DBG][CheckIsNeedSG] node=" << this->getNodePtr ()->GetId ()
-              << " nowUs=" << Simulator::Now ().GetMicroSeconds ()
-              << " inspected=" << inspectedPackets
-              << " queueSize=" << m_queue->GetSize ()
-              << " isNeedSg=" << isNeedSg
-              << std::endl;
+    NS_LOG_DEBUG ("[CheckIsNeedSG] node=" << this->getNodePtr ()->GetId ()
+                  << " nowUs=" << Simulator::Now ().GetMicroSeconds ()
+                  << " inspected=" << inspectedPackets
+                  << " queueSize=" << m_queue->GetSize ()
+                  << " isNeedSg=" << isNeedSg);
 }
 
 double TdmaSatmac::get_available_slot_group_ratio()
@@ -3410,6 +3481,15 @@ void TdmaSatmac::sg_opration(Ptr<Packet> p)
 		//TODO:initialize slot group
 		if(node_state_ == NODE_WORK_FI)
 		{
+			const int slotGroupCount = std::min(
+			    m_frame_len / slot_group_length,
+			    static_cast<int>(m_sg_info.size()));
+			if (m_slot_group < -1 || m_slot_group >= slotGroupCount)
+			{
+				NS_LOG_DEBUG("Discard invalid slot-group index " << m_slot_group
+				             << " after frame-length change");
+				m_slot_group = -1;
+			}
 			Ptr<UniformRandomVariable> rand = CreateObject<UniformRandomVariable>();
 			std::array<int, 4> possible_values = {8, 10, 12, 14};
 			int random_index = rand->GetInteger(0, possible_values.size() - 1);
@@ -3418,7 +3498,7 @@ void TdmaSatmac::sg_opration(Ptr<Packet> p)
 			if(m_slot_group == -1)
 			{
 				bool found = false;
-				for (int i = 0; i < m_frame_len / slot_group_length; i++)
+				for (int i = 0; i < slotGroupCount; i++)
 				{
 				    if (m_sg_info[i].geohash == this->GetGeohash()) {
 				        m_slot_group = i;
@@ -3429,10 +3509,22 @@ void TdmaSatmac::sg_opration(Ptr<Packet> p)
 				}
 				if (!found)
 				{
-				    m_slot_group = determine_SG();
-				    m_sg_info[m_slot_group].geohash = this->GetGeohash();
-				    m_sg_info[m_slot_group].sg_busy = SLOT_GROUP_MINE;
-				    m_sg_info[m_slot_group].t_valid = possible_values[random_index];
+				    int selectedSlotGroup = determine_SG();
+				    if (selectedSlotGroup >= 0 &&
+				        selectedSlotGroup < slotGroupCount &&
+				        static_cast<std::size_t>(selectedSlotGroup) < m_sg_info.size())
+				    {
+				        m_slot_group = selectedSlotGroup;
+				        m_sg_info[m_slot_group].geohash = this->GetGeohash();
+				        m_sg_info[m_slot_group].sg_busy = SLOT_GROUP_MINE;
+				        m_sg_info[m_slot_group].t_valid = possible_values[random_index];
+				    }
+				    else
+				    {
+				        m_slot_group = -1;
+				        NS_LOG_DEBUG("Node " << this->getNodePtr()->GetId()
+				                     << " found no available slot group");
+				    }
 				}
 
 				// std::cout<<"node "<<this->getNodePtr()->GetId()<<
@@ -3467,48 +3559,74 @@ void TdmaSatmac::sg_opration(Ptr<Packet> p)
 				// }
 
 				//重新选择一个时隙组
-				m_slot_group = determine_SG();
-				if(m_sg_info[m_slot_group].geohash == -1)
+				int selectedSlotGroup = determine_SG();
+				if (selectedSlotGroup < 0 ||
+				    selectedSlotGroup >= slotGroupCount ||
+				    static_cast<std::size_t>(selectedSlotGroup) >= m_sg_info.size())
 				{
+					m_slot_group = -1;
+					NS_LOG_DEBUG("Node " << this->getNodePtr()->GetId()
+					             << " found no replacement slot group");
+				}
+				else if(m_sg_info[selectedSlotGroup].geohash == -1)
+				{
+					m_slot_group = selectedSlotGroup;
 					m_sg_info[m_slot_group].geohash = this->GetGeohash();
 					m_sg_info[m_slot_group].t_valid = possible_values[random_index];
 					m_sg_info[m_slot_group].sg_busy = SLOT_GROUP_MINE;
 				}
-				else if(m_sg_info[m_slot_group].geohash ==this->GetGeohash())
+				else if(m_sg_info[selectedSlotGroup].geohash ==this->GetGeohash())
 				{
+					m_slot_group = selectedSlotGroup;
 					m_sg_info[m_slot_group].sg_busy = SLOT_GROUP_MINE;
+				}
+				else
+				{
+					m_slot_group = -1;
 				}
 				// std::cout<<"node "<<this->getNodePtr()->GetId()<<
 				// 		" geohash : "<<this->GetGeohash()<<
 				// 		" change slot_group to: "<<m_slot_group<<std::endl;
 			}
-			 SlotGroupTag tag;
-			 tag.SetFrameLen(m_frame_len);
-			 tag.SetGlobalSti(global_sti);
-			 tag.SetSlotGroupInfo(m_sg_info);
-			 tag.Set_MSlotGroup(m_slot_group);
-			 p->AddPacketTag(tag);
-			//  SlotGroupHeader hdr;
-			//  hdr.SetFrameLen(m_frame_len);
-			//  hdr.SetGlobalSti(global_sti);
-			//  hdr.SetSlotGroupInfo(m_sg_info);
-			//  hdr.Set_MSlotGroup(m_slot_group);
-			//  p->AddHeader(hdr);
 		}
 	}
-	else  //节点已经不需要时隙组
+	else  // 本节点当前没有非周期包
 	{
-	    if (m_slot_group != -1)
-	    {
-	        // std::cout << "node " << this->getNodePtr()->GetId()
-	        //           << " release slot_group: " << m_slot_group << std::endl;
+		// A slot group is leased to the geohash area, not to one queued
+		// packet.  Keep the local membership and continue advertising it even
+		// when this node's queue is temporarily empty.  slotgroupHandler() is
+		// the normal release point and clears the lease only after t_valid has
+		// counted down to zero.
+		const int slotGroupCount = std::min(
+		    m_frame_len / slot_group_length,
+		    static_cast<int>(m_sg_info.size()));
+		if (m_slot_group >= slotGroupCount)
+		{
+			NS_LOG_WARN("Discard invalid slot-group index " << m_slot_group
+			            << " after frame-length change");
+			m_slot_group = -1;
+		}
+		else if (m_slot_group >= 0 && m_sg_info[m_slot_group].t_valid <= 0)
+		{
+			m_sg_info[m_slot_group].geohash = -1;
+			m_sg_info[m_slot_group].sg_busy = SLOT_GROUP_FREE;
+			m_slot_group = -1;
+		}
+	}
 
-			if(m_sg_info[m_slot_group].t_valid > 0)
-			{
-				m_sg_info[m_slot_group].sg_busy = SLOT_GROUP_1HOP;
-			}
-	        m_slot_group = -1; // 重置为未分配状态
-	    }
+	// Keep disseminating an active geohash lease until its t_valid reaches
+	// zero.  This lets other nodes in the same geohash continue to discover
+	// and use the shared slot group even if this node has no packet right now.
+	if (node_state_ == NODE_WORK_FI &&
+	    m_slot_group >= 0 &&
+	    m_sg_info[m_slot_group].t_valid > 0)
+	{
+		SlotGroupTag tag;
+		tag.SetFrameLen(m_frame_len);
+		tag.SetGlobalSti(global_sti);
+		tag.SetSlotGroupInfo(m_sg_info);
+		tag.Set_MSlotGroup(m_slot_group);
+		p->AddPacketTag(tag);
 	}
 }
 }

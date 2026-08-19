@@ -19,6 +19,396 @@
  *              Moritz Kahlert <moritz.kahlert@udo.edu> (CNI)
  */
 
+// Keep the current TDMA baseline independent from the unfinished sensing and
+// aperiodic/CSMA experiments.  Set this to 0 only when the hybrid experiment is
+// ready to be brought back and audited separately.
+#define ISAC_PURE_TDMA_BASELINE 0
+
+#if ISAC_PURE_TDMA_BASELINE
+
+#include "ns3/core-module.h"
+#include "ns3/internet-module.h"
+#include "ns3/mobility-module.h"
+#include "ns3/network-module.h"
+#include "ns3/ocb-wifi-mac.h"
+#include "ns3/tdma-satmac.h"
+#include "ns3/wave-mac-helper.h"
+#include "ns3/wifi-80211p-helper.h"
+#include "ns3/wifi-module.h"
+
+#include <iomanip>
+#include <iostream>
+#include <vector>
+
+using namespace ns3;
+
+NS_LOG_COMPONENT_DEFINE ("V2xPureTdmaBaseline");
+
+namespace
+{
+
+struct BaselineCounters
+{
+  std::vector<uint32_t> appTx;
+  std::vector<uint32_t> appTxFailed;
+  std::vector<uint32_t> appRx;
+  std::vector<std::vector<uint32_t>> linkRx;
+  std::vector<uint32_t> phyDataTxBegin;
+  std::vector<uint32_t> phyDataTxEnd;
+  std::vector<uint32_t> phyFiTxBegin;
+  std::vector<uint32_t> phyTxDrop;
+  std::vector<std::vector<int64_t>> dataTxBeginUs;
+};
+
+NodeContainer g_vehicles;
+NetDeviceContainer g_tdmaDevices;
+Ipv4InterfaceContainer g_tdmaInterfaces;
+std::vector<Ptr<Socket>> g_sockets;
+BaselineCounters g_counters;
+uint32_t g_packetSize = 200;
+uint32_t g_packetCount = 10;
+Time g_packetInterval = MilliSeconds (100);
+
+int32_t
+FindVehicleByAddress (Ipv4Address address)
+{
+  for (uint32_t i = 0; i < g_tdmaInterfaces.GetN (); ++i)
+    {
+      if (g_tdmaInterfaces.GetAddress (i) == address)
+        {
+          return static_cast<int32_t> (i);
+        }
+    }
+  return -1;
+}
+
+void
+ReceiveBaselinePacket (uint32_t receiver, Ptr<Socket> socket)
+{
+  Address sourceAddress;
+  Ptr<Packet> packet;
+  while ((packet = socket->RecvFrom (sourceAddress)))
+    {
+      if (!InetSocketAddress::IsMatchingType (sourceAddress))
+        {
+          continue;
+        }
+
+      Ipv4Address source = InetSocketAddress::ConvertFrom (sourceAddress).GetIpv4 ();
+      int32_t sender = FindVehicleByAddress (source);
+      if (sender < 0 || static_cast<uint32_t> (sender) == receiver)
+        {
+          continue;
+        }
+
+      g_counters.appRx[receiver]++;
+      g_counters.linkRx[receiver][static_cast<uint32_t> (sender)]++;
+    }
+}
+
+void
+SendBaselinePacket (uint32_t sender, uint32_t sequence)
+{
+  Ptr<Packet> packet = Create<Packet> (g_packetSize);
+  int sent = g_sockets[sender]->Send (packet);
+  if (sent == static_cast<int> (g_packetSize))
+    {
+      g_counters.appTx[sender]++;
+    }
+  else
+    {
+      g_counters.appTxFailed[sender]++;
+    }
+
+  if (sequence + 1 < g_packetCount)
+    {
+      Simulator::Schedule (g_packetInterval,
+                           &SendBaselinePacket,
+                           sender,
+                           sequence + 1);
+    }
+}
+
+bool
+IsFrameType (Ptr<const Packet> packet, bool data)
+{
+  Ptr<Packet> copy = packet->Copy ();
+  WifiMacHeader header;
+  if (copy->RemoveHeader (header) == 0)
+    {
+      return false;
+    }
+  return data ? header.IsData () : header.IsSatmacData ();
+}
+
+void
+PhyTxBegin (uint32_t sender, Ptr<const Packet> packet, double txPowerW)
+{
+  (void) txPowerW;
+  if (IsFrameType (packet, true))
+    {
+      g_counters.phyDataTxBegin[sender]++;
+      g_counters.dataTxBeginUs[sender].push_back (
+        Simulator::Now ().GetMicroSeconds ());
+    }
+  else if (IsFrameType (packet, false))
+    {
+      g_counters.phyFiTxBegin[sender]++;
+    }
+}
+
+void
+PhyTxEnd (uint32_t sender, Ptr<const Packet> packet)
+{
+  if (IsFrameType (packet, true))
+    {
+      g_counters.phyDataTxEnd[sender]++;
+    }
+}
+
+void
+PhyTxDrop (uint32_t sender, Ptr<const Packet> packet)
+{
+  (void) packet;
+  g_counters.phyTxDrop[sender]++;
+}
+
+void
+InitializeCounters (uint32_t nodeCount)
+{
+  g_counters.appTx.assign (nodeCount, 0);
+  g_counters.appTxFailed.assign (nodeCount, 0);
+  g_counters.appRx.assign (nodeCount, 0);
+  g_counters.linkRx.assign (nodeCount, std::vector<uint32_t> (nodeCount, 0));
+  g_counters.phyDataTxBegin.assign (nodeCount, 0);
+  g_counters.phyDataTxEnd.assign (nodeCount, 0);
+  g_counters.phyFiTxBegin.assign (nodeCount, 0);
+  g_counters.phyTxDrop.assign (nodeCount, 0);
+  g_counters.dataTxBeginUs.assign (nodeCount, std::vector<int64_t> ());
+}
+
+bool
+PrintAndCheckResults ()
+{
+  const uint32_t nodeCount = g_vehicles.GetN ();
+  const uint32_t expectedTx = nodeCount * g_packetCount;
+  const uint32_t expectedRx = expectedTx * (nodeCount - 1);
+  uint32_t totalTx = 0;
+  uint32_t totalTxFailed = 0;
+  uint32_t totalRx = 0;
+  uint32_t totalPhyDataBegin = 0;
+  uint32_t totalPhyDataEnd = 0;
+  uint32_t totalPhyDrop = 0;
+  bool linksComplete = true;
+
+  std::cout << "\n=== PURE TDMA BASELINE RESULT ===\n";
+  for (uint32_t i = 0; i < nodeCount; ++i)
+    {
+      Ptr<MobilityModel> mobility = g_vehicles.Get (i)->GetObject<MobilityModel> ();
+      Vector position = mobility->GetPosition ();
+      totalTx += g_counters.appTx[i];
+      totalTxFailed += g_counters.appTxFailed[i];
+      totalRx += g_counters.appRx[i];
+      totalPhyDataBegin += g_counters.phyDataTxBegin[i];
+      totalPhyDataEnd += g_counters.phyDataTxEnd[i];
+      totalPhyDrop += g_counters.phyTxDrop[i];
+
+      std::cout << "vehicle=" << i
+                << " ns3NodeId=" << g_vehicles.Get (i)->GetId ()
+                << " position=(" << position.x << "," << position.y << ")"
+                << " appTx=" << g_counters.appTx[i]
+                << " appRx=" << g_counters.appRx[i]
+                << " phyDataTx=" << g_counters.phyDataTxBegin[i]
+                << " phyFiTx=" << g_counters.phyFiTxBegin[i]
+                << " phyTxDrop=" << g_counters.phyTxDrop[i]
+                << " dataTxBeginUs=";
+      for (int64_t timeUs : g_counters.dataTxBeginUs[i])
+        {
+          std::cout << timeUs << ",";
+        }
+      std::cout << std::endl;
+    }
+
+  std::cout << "\nBroadcast receive matrix (row=receiver, column=sender):\n";
+  for (uint32_t receiver = 0; receiver < nodeCount; ++receiver)
+    {
+      std::cout << "rx" << receiver << ":";
+      for (uint32_t sender = 0; sender < nodeCount; ++sender)
+        {
+          std::cout << " " << g_counters.linkRx[receiver][sender];
+          if (receiver != sender &&
+              g_counters.linkRx[receiver][sender] != g_packetCount)
+            {
+              linksComplete = false;
+            }
+        }
+      std::cout << std::endl;
+    }
+
+  double deliveryRatio = expectedRx > 0
+                           ? static_cast<double> (totalRx) / expectedRx
+                           : 0.0;
+  bool passed = totalTx == expectedTx &&
+                totalTxFailed == 0 &&
+                totalRx == expectedRx &&
+                totalPhyDataBegin == expectedTx &&
+                totalPhyDataEnd == expectedTx &&
+                totalPhyDrop == 0 &&
+                linksComplete;
+
+  std::cout << std::fixed << std::setprecision (3)
+            << "summary: appTx=" << totalTx << "/" << expectedTx
+            << " appRx=" << totalRx << "/" << expectedRx
+            << " deliveryRatio=" << deliveryRatio
+            << " phyDataBegin/End=" << totalPhyDataBegin << "/" << totalPhyDataEnd
+            << " appTxFailed=" << totalTxFailed
+            << " phyTxDrop=" << totalPhyDrop
+            << std::endl;
+  std::cout << "TDMA_BASELINE_" << (passed ? "PASS" : "FAIL") << std::endl;
+  return passed;
+}
+
+} // namespace
+
+int
+main (int argc, char* argv[])
+{
+  bool testMode = true;
+  double simulationTime = 2.0;
+  uint32_t nodeCount = 3;
+  uint32_t slotTimeUs = 1000;
+  uint32_t frameLength = 64;
+  double trafficStart = 0.5;
+  double intervalMs = 100.0;
+  bool enablePcap = false;
+
+  CommandLine cmd;
+  cmd.AddValue ("test", "Run the isolated pure-TDMA baseline", testMode);
+  cmd.AddValue ("time", "Simulation time in seconds", simulationTime);
+  cmd.AddValue ("node", "Number of TDMA vehicles (this baseline requires 3)", nodeCount);
+  cmd.AddValue ("slottime", "TDMA slot duration in microseconds", slotTimeUs);
+  cmd.AddValue ("FrameLen", "Fixed TDMA frame length in slots", frameLength);
+  cmd.AddValue ("packetSize", "Periodic broadcast payload size in bytes", g_packetSize);
+  cmd.AddValue ("packetCount", "Periodic broadcasts sent by each vehicle", g_packetCount);
+  cmd.AddValue ("intervalMs", "Periodic broadcast interval in milliseconds", intervalMs);
+  cmd.AddValue ("trafficStart", "Traffic start time in seconds", trafficStart);
+  cmd.AddValue ("pcap", "Write tdma-baseline pcap files", enablePcap);
+  cmd.Parse (argc, argv);
+
+  NS_ABORT_MSG_IF (!testMode,
+                   "This entry currently compiles only the isolated pure-TDMA test path");
+  NS_ABORT_MSG_IF (nodeCount != 3,
+                   "The 50m x 50m baseline is intentionally fixed to exactly 3 vehicles");
+  NS_ABORT_MSG_IF (g_packetCount == 0 || g_packetSize == 0,
+                   "packetCount and packetSize must be positive");
+  g_packetInterval = MilliSeconds (intervalMs);
+  Time lastPacketTime = Seconds (trafficStart) +
+                        g_packetInterval * (g_packetCount - 1);
+  NS_ABORT_MSG_IF (lastPacketTime + MilliSeconds (200) >= Seconds (simulationTime),
+                   "Increase --time so queued TDMA packets have time to finish");
+
+  RngSeedManager::SetSeed (13);
+  RngSeedManager::SetRun (1);
+  InitializeCounters (nodeCount);
+
+  g_vehicles.Create (nodeCount);
+
+  MobilityHelper mobility;
+  Ptr<ListPositionAllocator> positions = CreateObject<ListPositionAllocator> ();
+  positions->Add (Vector (0.0, 0.0, 0.0));
+  positions->Add (Vector (50.0, 0.0, 0.0));
+  positions->Add (Vector (25.0, 25.0, 0.0));
+  mobility.SetPositionAllocator (positions);
+  mobility.SetMobilityModel ("ns3::ConstantPositionMobilityModel");
+  mobility.Install (g_vehicles);
+
+  YansWifiChannelHelper channel = YansWifiChannelHelper::Default ();
+  YansWifiPhyHelper phy;
+  phy.SetChannel (channel.Create ());
+  phy.SetPcapDataLinkType (YansWifiPhyHelper::DLT_IEEE802_11);
+  phy.Set ("TxPowerStart", DoubleValue (20.0));
+  phy.Set ("TxPowerEnd", DoubleValue (20.0));
+  phy.Set ("RxSensitivity", DoubleValue (-95.0));
+
+  NqosWaveMacHelper mac = NqosWaveMacHelper::Default ();
+  Wifi80211pHelper wifi = Wifi80211pHelper::Default ();
+  wifi.SetRemoteStationManager ("ns3::ConstantRateWifiManager",
+                                "DataMode", StringValue ("OfdmRate12MbpsBW10MHz"),
+                                "ControlMode", StringValue ("OfdmRate12MbpsBW10MHz"),
+                                "NonUnicastMode", StringValue ("OfdmRate12MbpsBW10MHz"));
+  g_tdmaDevices = wifi.Install (phy, mac, g_vehicles, 1);
+
+  for (uint32_t i = 0; i < nodeCount; ++i)
+    {
+      Ptr<WifiNetDevice> device = DynamicCast<WifiNetDevice> (g_tdmaDevices.Get (i));
+      Ptr<OcbWifiMac> ocb = device ? DynamicCast<OcbWifiMac> (device->GetMac ()) : nullptr;
+      Ptr<TdmaSatmac> satmac = ocb
+                                ? DynamicCast<TdmaSatmac> (ocb->GetTdmaObject ())
+                                : nullptr;
+      NS_ABORT_MSG_IF (!satmac, "Failed to initialize SATMAC for vehicle " << i);
+      satmac->SetGlobalSti (static_cast<int> (i) + 1);
+      satmac->SetSlotTime (MicroSeconds (slotTimeUs));
+      satmac->SetFrameLen (static_cast<int> (frameLength));
+      satmac->SetAdjEnable (1);
+      satmac->SetAdjFrameEnable (1);
+      satmac->SetSlotGroupConfig (false, false, 0.0, 1.0);
+
+      device->GetPhy ()->TraceConnectWithoutContext (
+        "PhyTxBegin", MakeBoundCallback (&PhyTxBegin, i));
+      device->GetPhy ()->TraceConnectWithoutContext (
+        "PhyTxEnd", MakeBoundCallback (&PhyTxEnd, i));
+      device->GetPhy ()->TraceConnectWithoutContext (
+        "PhyTxDrop", MakeBoundCallback (&PhyTxDrop, i));
+    }
+
+  InternetStackHelper internet;
+  internet.Install (g_vehicles);
+  Ipv4AddressHelper ipv4;
+  ipv4.SetBase ("10.1.0.0", "255.255.255.0");
+  g_tdmaInterfaces = ipv4.Assign (g_tdmaDevices);
+
+  const uint16_t port = 5000;
+  TypeId udpFactory = TypeId::LookupByName ("ns3::UdpSocketFactory");
+  g_sockets.resize (nodeCount);
+  for (uint32_t i = 0; i < nodeCount; ++i)
+    {
+      Ptr<Socket> socket = Socket::CreateSocket (g_vehicles.Get (i), udpFactory);
+      socket->BindToNetDevice (g_tdmaDevices.Get (i));
+      NS_ABORT_MSG_IF (socket->Bind (InetSocketAddress (Ipv4Address::GetAny (), port)) < 0,
+                       "Failed to bind UDP socket for vehicle " << i);
+      socket->SetAllowBroadcast (true);
+      NS_ABORT_MSG_IF (socket->Connect (
+                         InetSocketAddress (Ipv4Address ("255.255.255.255"), port)) < 0,
+                       "Failed to connect broadcast socket for vehicle " << i);
+      socket->SetRecvCallback (MakeBoundCallback (&ReceiveBaselinePacket, i));
+      g_sockets[i] = socket;
+      Simulator::Schedule (Seconds (trafficStart), &SendBaselinePacket, i, 0);
+    }
+
+  if (enablePcap)
+    {
+      phy.EnablePcap ("tdma-baseline", g_tdmaDevices, true);
+    }
+
+  std::cout << "PURE_TDMA_TEST: vehicles=3 area=50m x 50m"
+            << " slotTimeUs=" << slotTimeUs
+            << " frameLength=" << frameLength
+            << " packetSize=" << g_packetSize
+            << " packetCountPerVehicle=" << g_packetCount
+            << " intervalMs=" << intervalMs
+            << " trafficStart=" << trafficStart
+            << " simulationTime=" << simulationTime
+            << std::endl;
+
+  Simulator::Stop (Seconds (simulationTime));
+  Simulator::Run ();
+  bool passed = PrintAndCheckResults ();
+  Simulator::Destroy ();
+  return passed ? 0 : 2;
+}
+
+#else // ISAC_PURE_TDMA_BASELINE
+
 #include "ns3/lte-helper.h"
 #include "ns3/core-module.h"
 #include "ns3/network-module.h"
@@ -36,9 +426,12 @@
 #include <ns3/spectrum-analyzer-helper.h>
 #include <ns3/multi-model-spectrum-channel.h>
 #include "ns3/ns2-mobility-helper.h"
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <iomanip>
+#include <limits>
+#include <map>
 #include <sstream>
 
 #include "ns3/wifi-module.h"
@@ -60,6 +453,7 @@
 #include "ns3/wifi-phy-state-helper.h"
 #include "ns3/GeohashHelper.h"
 #include "ns3/GlobalPacketDropController.h"
+#include "ns3/MacLayerController.h"
 #include "ns3/run_number.h"
 #include "ns3/tdma-satmac.h"
 #include "ns3/TxCounter.h"
@@ -69,6 +463,7 @@
 
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 //--building=1 --buildingfile=/home/wu/workspace/ns-3_c-v2x-master/src/wave/examples/9gong/buildings.xml --tracefile=/home/wu/workspace/ns-3_c-v2x-master/src/wave/examples/9gong/9gong.ns2
@@ -102,7 +497,7 @@ uint32_t ctr_totTx = 0; 	// Counter for total transmitted packets
 uint16_t lenCam = 100;  // Length of CAM message in bytes [50-300 Bytes]
 //double baseline= 2550.0;     // Baseline distance in meter (150m for urban, 320m for freeway)
 
-int testing = 1;
+int testing = 0;
 
 int m_tdma_enable = 1;
 int m_tdma_slottime_us = 1000;
@@ -118,16 +513,18 @@ NetDeviceContainer tdmaDataDevices;
 NetDeviceContainer csmaDataDevices;
 Ipv4InterfaceContainer tdmaIpInterfaces;
 
-uint16_t simTime = 100;                 // Simulation time in seconds
-uint32_t numVeh = 201;                  // Number of vehicles
+uint16_t simTime = 50;                  // Simulation time in seconds
+uint32_t numVeh = 200;                  // Number of vehicles
 double txPower = 6.7;                // Transmission power in dBm
+double rxSensitivity = -85.0;        // Receive sensitivity in dBm
+double pdrRangeMeters = 150.0;        // Distance used by periodic/aperiodic PDR statistics
 int testdistance = 150;
 
 
 int run_num = 0;
-bool slotgroup_ena = 1;//是否启用时隙组
+bool slotgroup_ena = 1;//启用原有时隙组，使非周期包能够进入 CSMA 发送窗口
 bool adj_ena_sg = 0;//是否启用时隙调整for时隙组
-bool variable_packet_size_ena = 1;//是否启用可变数据包大小
+bool variable_packet_size_ena = 1;//非周期包使用200~1200B离散随机长度；周期BSM仍固定
 double adjRatio_low_sg = 0.4;
 double adjRatio_high_sg = 0.8;
 
@@ -144,6 +541,9 @@ int framelenLow = 32;
 
 int m_wavePacketSize = 200;
 double m_waveInterval = 0.1;
+bool g_enableAperiodicTraffic = true;
+double g_aperiodicBaseIntervalMs = 50.0;
+double g_aperiodicExponentialMeanMs = 50.0;
 bool g_enablePerceptionDemand = false;
 double g_perceptionIntervalMs = 100.0;
 double g_perceptionFirstDelayMs = 5.0;
@@ -157,14 +557,14 @@ int64_t m_streamIndex = 0;
 WaveBsmHelper m_waveBsmHelper; ///< helper
 
 std::string tracefile;                  // Name of the tracefile
-std::string tracefile_200 = "/home/zxz/idle-satmac/mobility/map.mobility-200n.tcl";
-std::string tracefile_400 = "/home/zxz/idle-satmac/mobility/map.mobility-400n.tcl";
-std::string tracefile_600 = "/home/zxz/idle-satmac/mobility/map.mobility-600n.tcl";
-std::string tracefile_800 = "/home/zxz/idle-satmac/mobility/map.mobility-800n.tcl";
-std::string tracefile_1000 = "/home/zxz/idle-satmac/mobility/map.mobility-1000n.tcl";
-std::string tracefile_1200 = "/home/zxz/idle-satmac/mobility/map.mobility-1200n.tcl";
-std::string tracefile_1400 = "/home/zxz/idle-satmac/mobility/map.mobility-1400n.tcl";
-std::string tracefile_1600 = "/home/zxz/idle-satmac/mobility/map.mobility-1600n.tcl";
+std::string tracefile_200 = PROJECT_SOURCE_PATH "/mobility/map.mobility-200n.tcl";
+std::string tracefile_400 = PROJECT_SOURCE_PATH "/mobility/map.mobility-400n.tcl";
+std::string tracefile_600 = PROJECT_SOURCE_PATH "/mobility/map.mobility-600n.tcl";
+std::string tracefile_800 = PROJECT_SOURCE_PATH "/mobility/map.mobility-800n.tcl";
+std::string tracefile_1000 = PROJECT_SOURCE_PATH "/mobility/map.mobility-1000n.tcl";
+std::string tracefile_1200 = PROJECT_SOURCE_PATH "/mobility/map.mobility-1200n.tcl";
+std::string tracefile_1400 = PROJECT_SOURCE_PATH "/mobility/map.mobility-1400n.tcl";
+std::string tracefile_1600 = PROJECT_SOURCE_PATH "/mobility/map.mobility-1600n.tcl";
 //std::string tracefile="/home/wu/workspace/ns-3_c-v2x-master/mobility/city-big/updated-350-adj-all_1.tcl";                  // Name of the tracefile
 
 //std::string m_flowOutFile;
@@ -178,13 +578,39 @@ std::string bldgFile;// = "src/wave/examples/9gong/buildings.xml";
 // Responders users 
 //NodeContainer ueVeh;
 
-static uint32_t collision_count=0;
-static uint32_t PktsSent_count=0;
-static uint32_t PeriPktsRecv_count=0;
-static uint32_t AperiPktsRecv_count=0;
-static uint32_t PeriPktsDelay_count=0;
-static uint32_t AperiPktsDelay_count=0;
+static uint32_t g_statusPeriodSeconds = 1;
+static bool g_writeDelaySamples = false;
+static bool g_printAperiodicAccessStats = false;
+
+struct TrafficTotals
+{
+  uint64_t tx = 0;
+  uint64_t rxAll = 0;
+  uint64_t expectedRx = 0;
+  uint64_t rxInRange = 0;
+  uint64_t delaySampleCount = 0;
+  uint64_t delaySumUs = 0;
+};
+
+struct TrafficWindow
+{
+  uint64_t tx = 0;
+  uint64_t rxAll = 0;
+  uint64_t expectedRx = 0;
+  uint64_t rxInRange = 0;
+  uint64_t delaySampleCount = 0;
+  uint64_t delaySumUs = 0;
+};
+
+static TrafficTotals g_periodicTotals;
+static TrafficTotals g_aperiodicTotals;
 GlobalPacketDropController& dropController = GlobalPacketDropController::GetInstance();
+static std::unordered_set<uint64_t> g_tdmaCollisionPackets;
+static std::unordered_set<uint64_t> g_csmaCollisionPackets;
+static std::map<Mac48Address, Ptr<Node>> g_collisionSenderNodes;
+// Urban scenario: keep collision accounting on the same 150 m spatial scope
+// used by the periodic/aperiodic PDR statistics.
+static constexpr double g_collisionRangeMeters = 150.0;
 static std::vector<Ptr<TdmaSatmac>> g_perceptionSatmacs;
 static std::unique_ptr<carla::CarlaAdapter::Stub> g_carlaStub;
 static std::vector<int> g_nodeIndexToVehicleId;
@@ -199,6 +625,76 @@ static uint32_t g_carlaPerceptionLastDetectionCount = 0;
 static int64_t g_carlaPerceptionLastRadarTimestampMs = -1;
 static Vector g_carlaLastSyncedNode0Position = Vector (0.0, 0.0, 0.0);
 static bool g_carlaHasSyncedNode0Position = false;
+
+static bool
+IsLahmacCollisionReason (WifiPhyRxfailureReason reason)
+{
+  // These reasons correspond to the receiver states for which lahmac fired
+  // its custom PhyRxCollisionDrop trace.  BUSY_DECODING_PREAMBLE and
+  // PREAMBLE_DETECTION_PACKET_SWITCH are the split-out equivalents used by
+  // this newer ns-3 PHY during overlapping preamble reception.
+  return reason == CHANNEL_SWITCHING ||
+         reason == RXING ||
+         reason == TXING ||
+         reason == BUSY_DECODING_PREAMBLE ||
+         reason == PREAMBLE_DETECTION_PACKET_SWITCH;
+}
+
+static void
+PhyRxCollisionDropTrace (bool isTdma,
+                         Ptr<Node> receiverNode,
+                         Ptr<const Packet> packet,
+                         WifiPhyRxfailureReason reason)
+{
+  if (!packet || !receiverNode || !IsLahmacCollisionReason (reason))
+    {
+      return;
+    }
+
+  BsmTimeTag applicationTag;
+  if (!packet->PeekPacketTag (applicationTag))
+    {
+      return;
+    }
+
+  Ptr<Packet> packetCopy = packet->Copy ();
+  WifiMacHeader header;
+  if (packetCopy->RemoveHeader (header) == 0)
+    {
+      return;
+    }
+
+  auto sender = g_collisionSenderNodes.find (header.GetAddr2 ());
+  if (sender == g_collisionSenderNodes.end () || !sender->second)
+    {
+      return;
+    }
+
+  Ptr<MobilityModel> receiverMobility = receiverNode->GetObject<MobilityModel> ();
+  Ptr<MobilityModel> senderMobility = sender->second->GetObject<MobilityModel> ();
+  if (!receiverMobility || !senderMobility)
+    {
+      return;
+    }
+
+  const double distance = receiverMobility->GetDistanceFrom (senderMobility);
+  if (distance <= 0.0 || distance >= g_collisionRangeMeters)
+    {
+      return;
+    }
+
+  // A broadcast can fail at several receivers.  lahmac's PCR denominator is
+  // a packet count, so count each transmitted packet at most once per device
+  // type instead of counting receiver-side copies multiple times.
+  if (isTdma)
+    {
+      g_tdmaCollisionPackets.insert (packet->GetUid ());
+    }
+  else
+    {
+      g_csmaCollisionPackets.insert (packet->GetUid ());
+    }
+}
 
 static bool InitializeCarlaPerceptionBinding (void);
 static void PrintCarlaPerceptionBinding (void);
@@ -507,186 +1003,124 @@ SyncCarlaMobilityToNs3 (void)
 //     Simulator::Schedule(Seconds(s_period), &PrintStatus, s_period,log_simtime);
 // }
 
-void PrintStatus(uint32_t s_period)
+TrafficWindow
+CollectTrafficWindow (Ptr<WaveBsmStats> stats,
+                      TrafficTotals& totals,
+                      Ptr<OutputStreamWrapper> delayLog)
 {
-    // 获取周期性和非周期性统计对象
-    Ptr<WaveBsmStats> periodicStats = m_waveBsmHelper.GetWaveBsmStats();
-    Ptr<WaveBsmStats> aperiodicStats = m_waveBsmHelper.GetAperiodicStats();
-    uint32_t perceptionReq = 0;
-    uint32_t perceptionAcc = 0;
-    uint32_t perceptionExec = 0;
-    uint32_t perceptionDropFull = 0;
-    uint32_t perceptionDropTimeout = 0;
-    uint32_t perceptionQueueDepth = 0;
-    Time perceptionWaitTotal = Seconds (0);
+  TrafficWindow window;
+  window.tx = stats->GetTxPktCount ();
+  window.rxAll = stats->GetRxPktCount ();
+  window.expectedRx = stats->GetExpectedRxPktCount (1);
+  window.rxInRange = stats->GetRxPktInRangeCount (1);
+  std::vector<int>* delaySamples = stats->GetPktRecvDeltaTimeUs_vec ();
 
-    for (const auto& satmac : g_perceptionSatmacs)
-      {
-        if (satmac == 0)
-          {
-            continue;
-          }
-
-        perceptionReq += satmac->GetPerceptionRequestCount ();
-        perceptionAcc += satmac->GetPerceptionAcceptCount ();
-        perceptionExec += satmac->GetPerceptionExecuteCount ();
-        perceptionDropFull += satmac->GetPerceptionDropQueueFullCount ();
-        perceptionDropTimeout += satmac->GetPerceptionDropTimeoutCount ();
-        perceptionQueueDepth += satmac->GetPerceptionQueueDepth ();
-        perceptionWaitTotal += satmac->GetPerceptionTotalWaitTime ();
-      }
-
-    // 周期性数据包统计
-    int periodicPktsReceived = periodicStats->GetRxPktCount();
-
-    double periodicDelayMean = 0;
-    int periodicDelayMax, periodicDelayMin;
-    periodicDelayMean = periodicStats->GetPktRecvDeltaTimeUs(&periodicDelayMax, &periodicDelayMin);
-
-	std::vector<int> *tmpvec1 = periodicStats->GetPktRecvDeltaTimeUs_vec();
-	std::vector<int>::iterator iter1;
-	for(iter1 = tmpvec1->begin(); iter1 != tmpvec1->end(); iter1++)
-	{
-		*log_deltatime_bsm->GetStream() << *iter1 << std::endl;
-	}
-
-	std::vector<int> *tmpvec2 = aperiodicStats->GetPktRecvDeltaTimeUs_vec();
-	std::vector<int>::iterator iter2;
-	for(iter2 = tmpvec2->begin(); iter2 != tmpvec2->end(); iter2++)
-	{
-		*log_deltatime_aper->GetStream() << *iter2 << std::endl;
-	}
-
-	double bsmpdr = periodicStats->GetBsmPdr(1);
-	double culbsmpdr = periodicStats->GetCumulativeBsmPdr(1);
-    int periodicExpectedRx = periodicStats->GetExpectedRxPktCount(1);
-    int periodicRxInRange = periodicStats->GetRxPktInRangeCount(1);
-    int periodicLateDrop = periodicStats->GetLateDropCount();
-
-    // 非周期性数据包统计
-    int aperiodicPktsReceived = aperiodicStats->GetRxPktCount();
-
-    double aperiodicDelayMean= 0;
-    int aperiodicDelayMax, aperiodicDelayMin;
-    aperiodicDelayMean = aperiodicStats->GetPktRecvDeltaTimeUs(&aperiodicDelayMax, &aperiodicDelayMin);
-
-	double aperpdr = aperiodicStats->GetBsmPdr(1);
-	double culbaperpdr = aperiodicStats->GetCumulativeBsmPdr(1);
-    int aperiodicExpectedRx = aperiodicStats->GetExpectedRxPktCount(1);
-    int aperiodicRxInRange = aperiodicStats->GetRxPktInRangeCount(1);
-    int aperiodicLateDrop = aperiodicStats->GetLateDropCount();
-
-    uint32_t txCount_per = TxCounter::GetInstance().GetPeriodicCount();
-    uint32_t txCount_aper = TxCounter::GetInstance().GetAperiodicCount();
-
-    PeriPktsRecv_count += periodicPktsReceived;
-    AperiPktsRecv_count += aperiodicPktsReceived;
-
-    double pcr = (double)(collision_count + dropController.GetDropCount()) / (double)(txCount_per + txCount_aper);
-
-	double PeriPktsDelay_MeanCount = 0.0;
-	double AperiPktsDelay_MeanCount = 0.0;
-	double perceptionMeanWaitMs = 0.0;
-	double perceptionServiceRate = 0.0;
-    double interNodeDistance = -1.0;
-    if (allNodesCon.GetN () >= 2)
-      {
-        interNodeDistance = std::sqrt (
-          MobilityHelper::GetDistanceSquaredBetween (allNodesCon.Get (0), allNodesCon.Get (1)));
-      }
-	if(Simulator::Now() > Seconds(1.0))
-	{
-		PeriPktsDelay_count += (int)periodicDelayMean;
-		AperiPktsDelay_count += (int)aperiodicDelayMean;
-		PeriPktsDelay_MeanCount = PeriPktsDelay_count / ((int)Simulator::Now().GetSeconds() - 1);
-		AperiPktsDelay_MeanCount = AperiPktsDelay_count / ((int)Simulator::Now().GetSeconds() - 1);
-	}
-    if (perceptionExec > 0)
-      {
-        perceptionMeanWaitMs =
-          perceptionWaitTotal.GetMilliSeconds () / static_cast<double> (perceptionExec);
-      }
-    if (perceptionReq > 0)
-      {
-        perceptionServiceRate =
-          static_cast<double> (perceptionExec) / static_cast<double> (perceptionReq);
-      }
-
-    // 打印到控制台
-    std::cout << "t=" << Simulator::Now().GetSeconds()
-              << " Collision=" << collision_count
-              << " tdma/csma Collision=" << dropController.GetDropCount()
-              << " PCR=" << std::setprecision(3) << pcr
-              << " Periodic:"
-              << " Tx=" << txCount_per
-              << " Rx=" << PeriPktsRecv_count
-              << " ExpectedRx=" << periodicExpectedRx
-              << " RxInRange=" << periodicRxInRange
-              << " LateDrop=" << periodicLateDrop
-			  << " PDR/CPDR "<<std::setprecision(3)<<bsmpdr<<" "<<culbsmpdr
-              << " DelayMean/DelayMeanCount=" << std::setprecision(20) << (int)periodicDelayMean << "/" << PeriPktsDelay_MeanCount 
-              << " Aperiodic:"
-              << " Tx=" << txCount_aper
-              << " Rx=" << AperiPktsRecv_count
-              << " ExpectedRx=" << aperiodicExpectedRx
-              << " RxInRange=" << aperiodicRxInRange
-              << " LateDrop=" << aperiodicLateDrop
-			  << " PDR/CPDR "<<std::setprecision(3)<<aperpdr<<" "<<culbaperpdr
-              << " DelayMean/DelayMeanCount=" << std::setprecision(20) << (int)aperiodicDelayMean << "/" << AperiPktsDelay_MeanCount
-              /*<< " Perception:"
-              << " Req=" << perceptionReq
-              << " Acc=" << perceptionAcc
-              << " Exec=" << perceptionExec
-              << " DropFull=" << perceptionDropFull
-              << " DropTimeout=" << perceptionDropTimeout
-              << " QueueDepth=" << perceptionQueueDepth
-              << " ServiceRate=" << std::setprecision(6) << perceptionServiceRate
-              << " MeanWaitMs=" << std::setprecision(6) << perceptionMeanWaitMs
-              << " CarlaStepOk=" << g_carlaStepOkCount
-              << " CarlaStepFail=" << g_carlaStepFailCount
-              << " CarlaMobSyncOk=" << g_carlaMobilitySyncOkCount
-              << " CarlaMobSyncFail=" << g_carlaMobilitySyncFailCount
-              << " CarlaReadOk=" << g_carlaPerceptionReadOkCount
-              << " CarlaReadFail=" << g_carlaPerceptionReadFailCount
-              << " LastRadarTsMs=" << g_carlaPerceptionLastRadarTimestampMs
-              << " LastRadarDet=" << g_carlaPerceptionLastDetectionCount
-              << " d(0,1)=" << std::setprecision(6) << interNodeDistance
-              << " Ns3Node0Pos="
-              << (g_carlaHasSyncedNode0Position
-                    ? ("(" + std::to_string (g_carlaLastSyncedNode0Position.x) + ","
-                       + std::to_string (g_carlaLastSyncedNode0Position.y) + ","
-                       + std::to_string (g_carlaLastSyncedNode0Position.z) + ")")
-                    : std::string ("N/A"))*/
-              ;
-      std::cout << std::endl;
-
-    // 重置统计数据
-    periodicStats->SetTxPktCount(0);
-    periodicStats->SetRxPktCount(0);
-    aperiodicStats->SetTxPktCount(0);
-    aperiodicStats->SetRxPktCount(0);
-
-    periodicStats->ResetPktRecvDeltaTimeUs();
-    aperiodicStats->ResetPktRecvDeltaTimeUs();
-    periodicStats->SetLateDropCount(0);
-    aperiodicStats->SetLateDropCount(0);
-
-    for (int index = 1; index <= 1; index++) {
-        periodicStats->SetExpectedRxPktCount(index, 0);
-        periodicStats->SetRxPktInRangeCount(index, 0);
-        aperiodicStats->SetExpectedRxPktCount(index, 0);
-        aperiodicStats->SetRxPktInRangeCount(index, 0);
+  for (int delayUs : *delaySamples)
+    {
+      window.delaySumUs += static_cast<uint64_t> (delayUs);
+      if (g_writeDelaySamples && delayLog)
+        {
+          *delayLog->GetStream () << delayUs << std::endl;
+        }
     }
+  window.delaySampleCount = delaySamples->size ();
 
-    // 调度下一次打印
-    Simulator::Schedule(Seconds(s_period), &PrintStatus, s_period);
+  totals.tx += window.tx;
+  totals.rxAll += window.rxAll;
+  totals.expectedRx += window.expectedRx;
+  totals.rxInRange += window.rxInRange;
+  totals.delaySampleCount += window.delaySampleCount;
+  totals.delaySumUs += window.delaySumUs;
+
+  stats->SetTxPktCount (0);
+  stats->SetRxPktCount (0);
+  stats->SetExpectedRxPktCount (1, 0);
+  stats->SetRxPktInRangeCount (1, 0);
+  stats->SetLateDropCount (0);
+  stats->ResetPktRecvDeltaTimeUs ();
+  return window;
 }
 
+void
+CollectTrafficWindows (bool printProgress)
+{
+  TrafficWindow periodic = CollectTrafficWindow (
+    m_waveBsmHelper.GetWaveBsmStats (), g_periodicTotals, log_deltatime_bsm);
+  TrafficWindow aperiodic = CollectTrafficWindow (
+    m_waveBsmHelper.GetAperiodicStats (), g_aperiodicTotals, log_deltatime_aper);
+
+  if (printProgress)
+    {
+      const auto pdr = [] (uint64_t received, uint64_t expected) {
+        if (expected == 0)
+          {
+            return 0.0;
+          }
+
+        // Expected receivers are sampled when the application creates the
+        // packet, whereas in-range receptions are sampled when the packet is
+        // delivered.  A moving receiver can cross the range boundary during
+        // the TDMA queueing/air delay.  Preserve the original WaveBsmStats
+        // semantics and do not report that boundary effect as PDR > 100%.
+        return std::min (1.0,
+                         static_cast<double> (received) /
+                           static_cast<double> (expected));
+      };
+      const auto meanDelay = [] (uint64_t sum, uint64_t count) {
+        return count > 0 ? static_cast<int64_t> (sum / count) : int64_t {-1};
+      };
+      const uint64_t tdmaCollisionCount = g_tdmaCollisionPackets.size ();
+      const uint64_t csmaCollisionCount = g_csmaCollisionPackets.size ();
+      const uint64_t sameDeviceCollisionCount = tdmaCollisionCount + csmaCollisionCount;
+      const uint64_t crossDeviceCollisionCount = dropController.GetDropCount ();
+      const uint64_t applicationTxCount = g_periodicTotals.tx + g_aperiodicTotals.tx;
+      const double packetCollisionRate = applicationTxCount > 0
+        ? static_cast<double> (sameDeviceCollisionCount + crossDeviceCollisionCount) /
+            applicationTxCount
+        : 0.0;
+      std::cout << std::defaultfloat << std::setprecision (6)
+                << "t=" << Simulator::Now ().GetSeconds ()
+                << " TDMA_Collision=" << tdmaCollisionCount
+                << " CSMA_Collision=" << csmaCollisionCount
+                << " Total_Collision=" << sameDeviceCollisionCount
+                << " tdma/csma Collision=" << crossDeviceCollisionCount
+                << " PCR=" << std::fixed << std::setprecision (3)
+                << packetCollisionRate
+                << " Periodic: Tx=" << g_periodicTotals.tx
+                << " Rx=" << g_periodicTotals.rxAll
+                << " PDR/CPDR "
+                << pdr (periodic.rxInRange, periodic.expectedRx)
+                << " " << pdr (g_periodicTotals.rxInRange,
+                                g_periodicTotals.expectedRx)
+                << " DelayMean/DelayMeanCount="
+                << meanDelay (periodic.delaySumUs, periodic.delaySampleCount)
+                << "/" << meanDelay (g_periodicTotals.delaySumUs,
+                                      g_periodicTotals.delaySampleCount)
+                << " Aperiodic: Tx=" << g_aperiodicTotals.tx
+                << " Rx=" << g_aperiodicTotals.rxAll
+                << " PDR/CPDR "
+                << pdr (aperiodic.rxInRange, aperiodic.expectedRx)
+                << " " << pdr (g_aperiodicTotals.rxInRange,
+                                g_aperiodicTotals.expectedRx)
+                << " DelayMean/DelayMeanCount="
+                << meanDelay (aperiodic.delaySumUs, aperiodic.delaySampleCount)
+                << "/" << meanDelay (g_aperiodicTotals.delaySumUs,
+                                      g_aperiodicTotals.delaySampleCount)
+                << std::endl;
+    }
+}
 
 void
-PhyRxCollisionDropTrace(Ptr<const Packet> p)
+PrintStatus (uint32_t periodSeconds)
 {
-	collision_count++;
+  CollectTrafficWindows (true);
+  Simulator::Schedule (Seconds (periodSeconds), &PrintStatus, periodSeconds);
+}
+
+void
+CollectFinalTrafficWindow ()
+{
+  CollectTrafficWindows (false);
 }
 
 void config();
@@ -696,75 +1130,28 @@ int
 main (int argc, char *argv[])
   {
 
-    LogComponentEnable ("v2x_communication_mode_4", LOG_INFO);
-
-    // Command line arguments
+    // The formal entry used to expose every experiment-relevant knob on the
+    // command line.  Per project policy the simulation is now driven by the
+    // hard-coded defaults declared at the top of this file (simTime, numVeh,
+    // txPower, rxSensitivity, pdrRangeMeters, slot group, frame length, etc.).
+    // Run the entry with no arguments; all values come from the global
+    // variables below.  pdrRange is intentionally hard-coded to 150 m.
     CommandLine cmd;
-    cmd.AddValue ("test", "", testing);
-    cmd.AddValue ("time", "Simulation Time", simTime);
-    cmd.AddValue ("node", "Number of Vehicles", numVeh);
-     cmd.AddValue ("lenCam", "Packetsize in Bytes", lenCam);
-    cmd.AddValue ("log_collision", "name of the simtime logfile", simtime);
-    cmd.AddValue ("log_lpf", "name of the lpf logfile", lpfoutfile);
-    cmd.AddValue ("log_delta", "name of the delta time logfile", deltatime_file_bsm);
-
-//    cmd.AddValue ("log_rx_data", "name of the rx data logfile", rx_data);
-//    cmd.AddValue ("log_tx_data", "name of the tx data logfile", tx_data);
-//    cmd.AddValue ("tracefile", "Path of ns-3 tracefile", tracefile);
-    //cmd.AddValue ("baseline", "Distance in which messages are transmitted and must be received", baseline);
-
-    cmd.AddValue ("tdma", "enable tdma or not (802.11p)", m_tdma_enable);
-
-	cmd.AddValue ("slottime", "slot time in us.", m_tdma_slottime_us);
-
-    cmd.AddValue ("bsm", "(WAVE) BSM size (bytes)", m_wavePacketSize);
-    cmd.AddValue ("interval", "(WAVE) BSM interval (s)", m_waveInterval);
-    cmd.AddValue ("enablePerceptionDemand",
-                  "Enable periodic perception demand generation",
-                  g_enablePerceptionDemand);
-    cmd.AddValue ("perceptionIntervalMs",
-                  "Perception demand interval in milliseconds",
-                  g_perceptionIntervalMs);
-    cmd.AddValue ("perceptionFirstDelayMs",
-                  "Delay before the first perception demand in milliseconds",
-                  g_perceptionFirstDelayMs);
-    cmd.AddValue ("enableCarlaPerception",
-                  "Enable CARLA-backed perception callback reads",
-                  g_enableCarlaPerception);
-    cmd.AddValue ("carlaGrpcHost",
-                  "CARLA radar gRPC server host",
-                  g_carlaGrpcHost);
-    cmd.AddValue ("carlaGrpcPort",
-                  "CARLA radar gRPC server port",
-                  g_carlaGrpcPort);
-
-
-    cmd.AddValue ("FrameadjExpRatio", "",  frameadj_exp_ratio_);
-    cmd.AddValue ("FrameadjCutRatioThs", "",  frameadj_cut_ratio_ths_);
-    cmd.AddValue ("FrameadjCutRatioEhs", "",  frameadj_cut_ratio_ehs_);
-    cmd.AddValue ("AdjEnable", "",  adjEna);
-    cmd.AddValue ("AdjFrameEnable", "",  adjFrameEna);
-    cmd.AddValue ("FrameLen", "",  framelen);
-    cmd.AddValue ("FrameLenUp", "",  framelenUp);
-    cmd.AddValue ("FrameLenLow", "",  framelenLow);
-
-
-    //NOTICE:obstacle shadowing model is disabled.
-    cmd.AddValue ("building", "Use obstacle building shadowing.", m_loadBuildings);
-    cmd.AddValue ("buildingfile", "Path of building file", bldgFile);
-
-
-	cmd.AddValue("run_num", "The run number", run_num);  // 将 run_num 作为命令行参数传递
-	cmd.AddValue("adj_ena_sg", "Enable timeslot adjustment for timeslot groups", adj_ena_sg); 
-	cmd.AddValue("adjRatio_low_sg", "Timeslot adjustment for timeslot groups low ratio", adjRatio_low_sg); 
-	cmd.AddValue("adjRatio_high_sg", "Timeslot adjustment for timeslot groups high ratio", adjRatio_high_sg); 
-	cmd.AddValue("slotgroup_ena", "Timeslot adjustment for timeslot groups high ratio", slotgroup_ena); 
-	cmd.AddValue("variable_packet_size_ena", "Whether to enable variable packet size", variable_packet_size_ena); 
-	// 设置 run_num
-
-
-    //--building=1 --tracefile=/home/wu/workspace/ns-3_c-v2x-master/src/wave/examples/newyork/newyorkmobility.ns2 --buildingfile=/home/wu/workspace/ns-3_c-v2x-master/src/wave/examples/newyork/buildings.xml
     cmd.Parse (argc, argv);
+
+    NS_ABORT_MSG_IF (testing != 0,
+                     "The formal mobility-trace run requires --test=0");
+    NS_ABORT_MSG_IF (numVeh != 200 && numVeh != 400 && numVeh != 600,
+                     "Supported formal node counts are exactly 200, 400, or 600");
+    NS_ABORT_MSG_IF (simTime <= 1, "Simulation time must be greater than one second");
+    NS_ABORT_MSG_IF (g_statusPeriodSeconds == 0,
+                     "statusPeriod must be greater than zero");
+    NS_ABORT_MSG_IF (g_enableAperiodicTraffic &&
+                       (g_aperiodicBaseIntervalMs < 0.0 ||
+                        g_aperiodicExponentialMeanMs < 0.0 ||
+                        (g_aperiodicBaseIntervalMs == 0.0 &&
+                         g_aperiodicExponentialMeanMs == 0.0)),
+                     "Aperiodic intervals must be non-negative and not both zero");
 
     RunNumber::GetInstance().SetRunNum(run_num);  // 将 run_num 设置到 RunNumber 实例中
 	RunNumber::GetInstance().SetAdjEnaSg(adj_ena_sg);
@@ -777,8 +1164,11 @@ main (int argc, char *argv[])
 
     AsciiTraceHelper ascii;
  //   log_simtime = ascii.CreateFileStream(simtime);
- 	log_deltatime_bsm = ascii.CreateFileStream(deltatime_file_bsm);
-	log_deltatime_aper = ascii.CreateFileStream(deltatime_file_aper);
+	if (g_writeDelaySamples)
+	  {
+	    log_deltatime_bsm = ascii.CreateFileStream(deltatime_file_bsm);
+	    log_deltatime_aper = ascii.CreateFileStream(deltatime_file_aper);
+	  }
 //    log_rx_data = ascii.CreateFileStream(rx_data);
 //    log_tx_data = ascii.CreateFileStream(tx_data);
 //    log_connections = ascii.CreateFileStream(connections);
@@ -793,56 +1183,39 @@ main (int argc, char *argv[])
 
 	//*log_simtime->GetStream() << "Simtime;TotalRx;TotalTx;PRR" << std::endl;
 	//Simulator::Schedule(Seconds(1), &PrintStatus, 1, log_simtime);
-	Simulator::Schedule(Seconds(1), &PrintStatus, 1);
+	Simulator::Schedule(Seconds(g_statusPeriodSeconds),
+	                    &PrintStatus,
+	                    g_statusPeriodSeconds);
 	CheckThroughput ();
 
 	NS_LOG_INFO ("Starting Simulation...");
 		Simulator::Stop(MilliSeconds(simTime*1000+40));
-		Simulator::Run();
-			std::cout << "PeriodicPerNode:";
-			for (uint32_t i = 0; i < numVeh; ++i)
-			{
-			  std::cout << " node" << i
-			            << "(Tx=" << BsmApplication::GetPeriodicNodeTxCount (i)
-			            << ",Rx=" << BsmApplication::GetPeriodicNodeRxCount (i)
-			            << ")";
-			}
-			std::cout << std::endl;
-			std::cout << "AperiodicPerNode:";
-			for (uint32_t i = 0; i < numVeh; ++i)
-			{
-			  std::cout << " node" << i
-			            << "(Tx=" << BsmApplication::GetAperiodicNodeTxCount (i)
-			            << ",Rx=" << BsmApplication::GetAperiodicNodeRxCount (i)
-			            << ")";
-			}
-			std::cout << std::endl;
-			std::cout << "AperiodicDebug:"
-			          << " attemptTDMA=" << BsmApplication::GetAperiodicAttemptOnTdmaCount ()
-			          << " attemptCSMA=" << BsmApplication::GetAperiodicAttemptOnCsmaCount ()
-			          << " sendFailTDMA=" << BsmApplication::GetAperiodicSendFailOnTdmaCount ()
-			          << " sendFailCSMA=" << BsmApplication::GetAperiodicSendFailOnCsmaCount ()
-			          << " sgStart=" << TdmaSatmac::GetSlotGroupStartCount ()
-			          << " sgHandlerEnter=" << TdmaSatmac::GetSlotGroupHandlerEnterCount ()
-			          << " checkNeedSg=" << TdmaSatmac::GetCheckIsNeedSgCallCount ()
-			          << " checkNeedSgTrue=" << TdmaSatmac::GetCheckIsNeedSgTrueCount ()
-			          << " refreshCfg=" << TdmaSatmac::GetRefreshRunConfigCallCount ()
-			          << " refreshCfgBypass=" << TdmaSatmac::GetRefreshRunConfigExplicitBypassCount ()
-			          << " fiSgEnabled=" << TdmaSatmac::GetSlotGroupEnabledAtFiCount ()
-			          << " fiSgDisabled=" << TdmaSatmac::GetSlotGroupDisabledAtFiCount ()
-			          << " genFi=" << TdmaSatmac::GetGenerateSendFiPacketCount ()
-			          << " stateListen=" << TdmaSatmac::GetNodeListenStateCount ()
-			          << " stateWaitReq=" << TdmaSatmac::GetNodeWaitRequestStateCount ()
-			          << " stateRequest=" << TdmaSatmac::GetNodeRequestStateCount ()
-			          << " stateWorkFi=" << TdmaSatmac::GetNodeWorkFiStateCount ()
-			          << " initCalls=" << TdmaSatmac::GetInitializeCallCount ()
-			          << " startCalls=" << TdmaSatmac::GetStartCallCount ()
-			          << " slotHandlerEnter=" << TdmaSatmac::GetSlotHandlerEnterCount ()
-			          << " startPtrMismatch=" << TdmaSatmac::GetStartPtrMismatchCount ()
-			          << " slotHandlerPtrMismatch=" << TdmaSatmac::GetSlotHandlerPtrMismatchCount ()
-			          << " tdmaToCsmaTransfer=" << MacLayerController::GetTdmaToCsmaAperiodicTransferCount ()
-			          << std::endl;
-			Simulator::Destroy();
+			Simulator::Run();
+				CollectFinalTrafficWindow ();
+				if (g_printAperiodicAccessStats)
+				  {
+				    const uint64_t generatedToTdma =
+				      BsmApplication::GetAperiodicAttemptOnTdmaCount ();
+				    const uint64_t generatedToCsma =
+				      BsmApplication::GetAperiodicAttemptOnCsmaCount ();
+				    const uint64_t transferredToCsma =
+				      MacLayerController::GetTdmaToCsmaAperiodicTransferCount ();
+				    const uint64_t generatedPackets = generatedToTdma + generatedToCsma;
+				    const double meanPacketSize = generatedPackets > 0
+				      ? static_cast<double> (
+				          m_waveBsmHelper.GetAperiodicStats ()->GetTxByteCount ()) /
+				          generatedPackets
+				      : 0.0;
+				    std::cout << std::defaultfloat << std::setprecision (6)
+				              << "AperiodicAccess: generatedToTDMA=" << generatedToTdma
+				              << " generatedDirectToCSMA=" << generatedToCsma
+				              << " transferredTDMAtoCSMA=" << transferredToCsma
+				              << " totalReachedCSMA="
+				              << generatedToCsma + transferredToCsma
+				              << " meanPayloadBytes=" << meanPacketSize
+				              << std::endl;
+				  }
+				Simulator::Destroy();
 
 	NS_LOG_INFO("Simulation done.");
 	return 0;
@@ -900,7 +1273,6 @@ void config()
 //	  // Treating as ERROR
 //	}
 
-	std::cout << "Creating " << (unsigned)numVeh << " nodes " << "\n";
 	allNodesCon.Create (numVeh);
 	// Name nodes
 	for (uint32_t i = 0; i < numVeh; ++i)
@@ -913,13 +1285,14 @@ void config()
 
 	YansWifiChannelHelper wifiChannel2;
 	wifiChannel2.SetPropagationDelay ("ns3::ConstantSpeedPropagationDelayModel");
-	Config::SetDefault ("ns3::CniUrbanmicrocellPropagationLossModel::Frequency", DoubleValue(5800e6));
+	Config::SetDefault ("ns3::CniUrbanmicrocellPropagationLossModel::Frequency", DoubleValue(5900e6));
 	Config::SetDefault ("ns3::CniUrbanmicrocellPropagationLossModel::LosEnabled", BooleanValue(true));
 	wifiChannel2.AddPropagationLoss ("ns3::CniUrbanmicrocellPropagationLossModel");
 
 	Ptr<YansWifiChannel> channel = wifiChannel2.Create ();
 	YansWifiPhyHelper wifiPhy2;
 	wifiPhy2.SetChannel (channel);
+	wifiPhy2.Set ("ChannelSettings", StringValue ("{180, 10, BAND_5GHZ, 0}"));
 	wifiPhy2.SetPcapDataLinkType (YansWifiPhyHelper::DLT_IEEE802_11);
 	wifiPhy2.SetErrorRateModel ("ns3::NistErrorRateModel");
 	wifiPhy2.DisablePreambleDetectionModel ();
@@ -935,7 +1308,7 @@ void config()
 	// Set Tx Power
 	wifiPhy2.Set ("TxPowerStart",DoubleValue (txPower));
 	wifiPhy2.Set ("TxPowerEnd", DoubleValue (txPower));
-	wifiPhy2.Set ("RxSensitivity", DoubleValue (-85));//about 200m
+	wifiPhy2.Set ("RxSensitivity", DoubleValue (rxSensitivity));//about 200m
 
 	tdmaDataDevices = wifi80211p.Install (wifiPhy2, wifi80211pMac, allNodesCon, 1);
 
@@ -947,6 +1320,7 @@ void config()
 	Ptr<YansWifiChannel> csmaChannel = csmaWifiChannel.Create();
 	YansWifiPhyHelper csmaWifiPhy;
 	csmaWifiPhy.SetChannel(csmaChannel);
+	csmaWifiPhy.Set("ChannelSettings", StringValue("{180, 10, BAND_5GHZ, 0}"));
 	csmaWifiPhy.SetPcapDataLinkType(YansWifiPhyHelper::DLT_IEEE802_11);
 	csmaWifiPhy.SetErrorRateModel ("ns3::NistErrorRateModel");
 	csmaWifiPhy.DisablePreambleDetectionModel ();
@@ -956,7 +1330,7 @@ void config()
 	// better approximate the old SATMAC project's looser receive admission.
 	// -88 dBm pushes aperiodic delivery slightly above the old reference, so
 	// split the difference to fine-tune toward the original result envelope.
-	csmaWifiPhy.Set("RxSensitivity", DoubleValue(-85.0));
+	csmaWifiPhy.Set("RxSensitivity", DoubleValue(rxSensitivity));
 
 	// 设置CSMA的802.11p MAC和PHY
 	NqosWaveMacHelper csmaWaveMac = NqosWaveMacHelper::Default();
@@ -968,6 +1342,29 @@ void config()
 
 	// 为CSMA设备安装物理层和MAC层
 	csmaDataDevices = csmaWifi.Install(csmaWifiPhy, csmaWaveMac, allNodesCon);
+	for (uint32_t i = 0; i < numVeh; ++i)
+	{
+		Ptr<WifiNetDevice> tdmaWifi = DynamicCast<WifiNetDevice>(tdmaDataDevices.Get(i));
+		Ptr<WifiNetDevice> csmaWifiDevice = DynamicCast<WifiNetDevice>(csmaDataDevices.Get(i));
+		NS_ABORT_MSG_IF(!tdmaWifi || !csmaWifiDevice,
+		                "TDMA/CSMA device installation did not create WifiNetDevice objects");
+		NS_ABORT_MSG_IF(tdmaWifi->GetPhy()->GetFrequency() != 5900 ||
+		                  csmaWifiDevice->GetPhy()->GetFrequency() != 5900,
+		                "TDMA and CSMA PHYs must both use 5.9 GHz");
+
+		Ptr<Node> receiverNode = allNodesCon.Get(i);
+		g_collisionSenderNodes[tdmaWifi->GetMac()->GetAddress()] = receiverNode;
+		g_collisionSenderNodes[csmaWifiDevice->GetMac()->GetAddress()] = receiverNode;
+
+		const bool tdmaTraceConnected = tdmaWifi->GetPhy()->TraceConnectWithoutContext(
+		  "PhyRxDrop",
+		  MakeBoundCallback(&PhyRxCollisionDropTrace, true, receiverNode));
+		const bool csmaTraceConnected = csmaWifiDevice->GetPhy()->TraceConnectWithoutContext(
+		  "PhyRxDrop",
+		  MakeBoundCallback(&PhyRxCollisionDropTrace, false, receiverNode));
+		NS_ABORT_MSG_IF(!tdmaTraceConnected || !csmaTraceConnected,
+		                "Unable to connect PHY collision statistics traces");
+	}
 
 
 
@@ -1066,24 +1463,12 @@ void config()
 
     } else {
 
-   	if (numVeh <=201)
-   		tracefile = tracefile_200;
-   	else if (numVeh <=401)
-   		tracefile = tracefile_400;
-   	else if (numVeh <=601)
-   		tracefile = tracefile_600;
-   	else if (numVeh <=801)
-   		tracefile = tracefile_800;
-   	else if (numVeh <=1001)
-   		tracefile = tracefile_1000;
-      	else if (numVeh <=1201)
-       	tracefile = tracefile_1200;
-      	else if (numVeh <=1401)
-       	tracefile = tracefile_1400;
-      	else if (numVeh <=1601)
-        	tracefile = tracefile_1400;
-
-        std::cout<<"===Loading trace file...===" << tracefile << std::endl;
+	if (numVeh == 200)
+		tracefile = tracefile_200;
+	else if (numVeh == 400)
+		tracefile = tracefile_400;
+	else if (numVeh == 600)
+		tracefile = tracefile_600;
 
         Ns2MobilityHelper ns2 = Ns2MobilityHelper(tracefile);
         ns2.Install();
@@ -1095,12 +1480,19 @@ void config()
 
     //if (!m_tdma_enable) {
 
-    	  int chAccessMode = 0;
-    	  m_txSafetyRanges.resize (1, 0);
-    	  m_txSafetyRanges[0] = 160;
+          int chAccessMode = 0;
+          m_txSafetyRanges.resize (1, 0);
+          m_txSafetyRanges[0] = pdrRangeMeters;
 
-    	  m_waveBsmHelper.GetWaveBsmStats ()->SetLogging (0);
-    	  m_waveBsmHelper.SetAttribute ("EnablePerceptionDemand",
+	  m_waveBsmHelper.GetWaveBsmStats ()->SetLogging (0);
+	  m_waveBsmHelper.GetAperiodicStats ()->SetLogging (0);
+	  m_waveBsmHelper.SetAttribute ("EnableAperiodicTraffic",
+	                               BooleanValue (g_enableAperiodicTraffic));
+	  m_waveBsmHelper.SetAttribute ("AperiodicBaseInterval",
+	                               TimeValue (MilliSeconds (g_aperiodicBaseIntervalMs)));
+	  m_waveBsmHelper.SetAttribute ("AperiodicExponentialMean",
+	                               TimeValue (MilliSeconds (g_aperiodicExponentialMeanMs)));
+	  m_waveBsmHelper.SetAttribute ("EnablePerceptionDemand",
     	                               BooleanValue (g_enablePerceptionDemand));
     	  m_waveBsmHelper.SetAttribute ("PerceptionInterval",
     	                               TimeValue (MilliSeconds (g_perceptionIntervalMs)));
@@ -1152,7 +1544,7 @@ void config()
                   tdmaMac->InitialTdma ();
                 }
               Ptr<TdmaSatmac> satmac =
-                tdmaMac ? tdmaMac->GetTdmaObject () : 0;
+                tdmaMac ? DynamicCast<TdmaSatmac> (tdmaMac->GetTdmaObject ()) : 0;
 	              g_perceptionSatmacs[i] = satmac;
 	              if (satmac != 0)
 	                {
@@ -1185,8 +1577,6 @@ void config()
 //    Ptr<TdmaSatmac> t4 = DynamicCast<TdmaSatmac> (t3->GetTdmaObject());
 //    //t4->TraceConnectWithoutContext ("BCHTrace", MakeBoundCallback (&SidelinkV2xAnnouncementMacTrace, host));
 //    t4->TraceConnectWithoutContext ("BCHTrace", MakeBoundCallback (&SidelinkV2xAnnouncementMacTrace, host));
-    tdmaDataDevices.Get (0) ->GetObject<WifiNetDevice> () -> GetPhy ()->TraceConnectWithoutContext ("PhyRxCollisionDrop", MakeCallback (&PhyRxCollisionDropTrace));
-    csmaDataDevices.Get (0) ->GetObject<WifiNetDevice> () -> GetPhy ()->TraceConnectWithoutContext ("PhyRxCollisionDrop", MakeCallback (&PhyRxCollisionDropTrace));
 //PhyRxCollisionDrop
 }
 
@@ -1241,3 +1631,5 @@ void CheckThroughput ()
 
   */
 }
+
+#endif // ISAC_PURE_TDMA_BASELINE

@@ -90,6 +90,24 @@ public:
    */
   Ptr<const Packet> Dequeue (WifiMacHeader *hdr);
   Ptr<const Packet> Peek (WifiMacHeader *hdr);
+
+  /**
+   * \brief Return the next packet for an owned TDMA broadcast slot.
+   *
+   * The queue remains a single physical FIFO.  These two methods apply a
+   * logical service order: the oldest periodic packet is selected first;
+   * when no periodic packet is waiting, the oldest aperiodic packet is
+   * selected.  FIFO order is preserved within each traffic class.
+   */
+  Ptr<const Packet> DequeueForTdmaTransmission (WifiMacHeader *hdr);
+  Ptr<const Packet> PeekForTdmaTransmission (WifiMacHeader *hdr);
+  /**
+   * \brief Check whether an aperiodic packet is waiting without changing
+   *        queue order or refreshing packet timestamps.
+   *
+   * Expired packets are removed by the normal queue cleanup first.
+   */
+  bool HasAperiodicPacket (uint32_t *inspectedPackets = 0);
   /**
    * If exists, removes <i>packet</i> from queue and returns true. Otherwise it
    * takes no effects and return false. Deletion of the packet is
@@ -114,6 +132,7 @@ private:
   typedef std::list<struct Item>::iterator PacketQueueI;
 
   void Cleanup (void);
+  PacketQueueI GetTdmaTransmissionIterator (void);
   Mac48Address GetAddressForPacket (enum WifiMacHeader::AddressType type, PacketQueueI);
 
   struct Item

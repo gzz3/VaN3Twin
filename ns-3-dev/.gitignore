@@ -113,6 +113,30 @@
 
 gitignorer.sh
 
+# ns-3-isac custom WAVE/Wi-Fi integration.  Keep the upstream modules ignored,
+# but version the files that implement application traffic, TDMA handoff and
+# per-device ingress control.
+!/src/wave/
+/src/wave/*
+!/src/wave/helper/
+/src/wave/helper/*
+!/src/wave/helper/wave-bsm-helper.cc
+!/src/wave/helper/wave-bsm-helper.h
+!/src/wave/helper/wave-bsm-stats.cc
+!/src/wave/helper/wave-bsm-stats.h
+!/src/wave/model/
+/src/wave/model/*
+!/src/wave/model/bsm-application.cc
+!/src/wave/model/bsm-application.h
+!/src/wave/model/ocb-wifi-mac.cc
+!/src/wave/model/ocb-wifi-mac.h
+!/src/wifi/
+/src/wifi/*
+!/src/wifi/model/
+/src/wifi/model/*
+!/src/wifi/model/wifi-net-device.cc
+!/src/wifi/model/wifi-net-device.h
+
 /.settings/
 /bindings/
 # /contrib/
@@ -120,7 +144,6 @@ gitignorer.sh
 #/examples/
 /log/
 /patch/
-/scratch/
 /utils/
 /waf-tools/
 /CHANGES.html

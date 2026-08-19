@@ -75,6 +75,8 @@ MacLayerController::Initialize (Ptr<WifiNetDevice> tdmaDevice,
   m_csmaDevice = csmaDevice;
   m_currentDevice = tdmaDevice;
   m_node = node;
+  EnableDevice (m_tdmaDevice);
+  DisableDevice (m_csmaDevice);
 }
 
 void
@@ -160,7 +162,7 @@ MacLayerController::TransferPackets (Ptr<WifiNetDevice> fromDevice, Ptr<WifiNetD
 
   if (fromDevice == m_tdmaDevice)
     {
-      Ptr<TdmaSatmac> satmac = fromMac->GetTdmaObject ();
+      Ptr<TdmaSatmac> satmac = DynamicCast<TdmaSatmac> (fromMac->GetTdmaObject ());
       if (satmac == 0)
         {
           return;
@@ -181,12 +183,11 @@ MacLayerController::TransferPackets (Ptr<WifiNetDevice> fromDevice, Ptr<WifiNetD
               if (deltaUs < 100000 && packet->PeekPacketTag (aperiodicTag))
                 {
                   Time randomDelay = GetRandomTimeDelay ();
-                  std::cout << "[DBG][TransferPackets] tdma->csma node=" << m_node->GetId ()
-                            << " nowUs=" << Simulator::Now ().GetMicroSeconds ()
-                            << " deltaUs=" << deltaUs
-                            << " randomDelayUs=" << randomDelay.GetMicroSeconds ()
-                            << " packetSize=" << packet->GetSize ()
-                            << std::endl;
+                  NS_LOG_DEBUG ("[TransferPackets] tdma->csma node=" << m_node->GetId ()
+                                << " nowUs=" << Simulator::Now ().GetMicroSeconds ()
+                                << " deltaUs=" << deltaUs
+                                << " randomDelayUs=" << randomDelay.GetMicroSeconds ()
+                                << " packetSize=" << packet->GetSize ());
                   /*std::cout << "[APER-XFER-TDMA2CSMA] node=" << m_node->GetId ()
                             << " now=" << Simulator::Now ().GetMilliSeconds ()
                             << "ms deltaUs=" << deltaUs
@@ -260,7 +261,8 @@ MacLayerController::TransBsmPacket (Ptr<const Packet> pkt, WifiMacHeader hdr)
   if (m_currentDevice == m_csmaDevice && m_tdmaDevice)
     {
       Ptr<OcbWifiMac> tdmaMac = DynamicCast<OcbWifiMac> (m_tdmaDevice->GetMac ());
-      Ptr<TdmaSatmac> satmac = tdmaMac ? tdmaMac->GetTdmaObject () : nullptr;
+      Ptr<TdmaSatmac> satmac =
+          tdmaMac ? DynamicCast<TdmaSatmac> (tdmaMac->GetTdmaObject ()) : nullptr;
       if (satmac)
         {
           satmac->GetTdmaQueue ()->Enqueue (pkt, hdr);
