@@ -223,6 +223,9 @@ OpenCDA/
 # build-support/test-files/
 build-support/
 ns3
+!/CMakeLists.txt
+!/contrib/satmac/CMakeLists.txt
+!/ns3
 # CMakeLists.txt
 !/src/automotive/model/SignalInfo/CV2X/CMakeLists.txt
 !/src/automotive/model/SignalInfo/LTE/CMakeLists.txt

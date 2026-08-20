@@ -457,3 +457,9 @@ src/automotive/examples/v2v-student-application-80211p-denm.cc
 /ns-3-dev/.devtools/
 /ns-3-dev/ns3-env.sh
 /ns-3-dev/ns3
+
+# These are source/build entry points, not generated build output.
+# Keep them in a fresh clone so CMake and the standard ./ns3 wrapper work.
+!/ns-3-dev/CMakeLists.txt
+!/ns-3-dev/contrib/satmac/CMakeLists.txt
+!/ns-3-dev/ns3
