@@ -435,7 +435,6 @@ main (int argc, char* argv[])
 #include <sstream>
 
 #include "ns3/wifi-module.h"
-#include "ns3/v4ping-helper.h"
 #include "ns3/applications-module.h"
 #include "ns3/itu-r-1411-los-propagation-loss-model.h"
 #include "ns3/ocb-wifi-mac.h"
