@@ -31,6 +31,7 @@
 #include "ns3/MacLayerController.h"
 #include "ns3/bsm-timetag.h"
 #include "ns3/ocb-wifi-mac.h"
+#include "ns3/run_number.h"
 #include "ns3/tdma-satmac.h"
 #include "ns3/wifi-net-device.h"
 
@@ -125,6 +126,7 @@ BsmApplication::BsmApplication ()
     m_nodesMoving (0),
     m_unirv (0),
     m_aperiodicIntervalRv (0),
+    m_aperiodicPacketSizeRv (0),
     m_nodeId (0),
     m_chAccessMode (0),
     m_txMaxDelay (MilliSeconds (10)),
@@ -135,6 +137,7 @@ BsmApplication::BsmApplication ()
     m_tdmaSocket (0),
     m_csmaSocket (0),
     m_enableAperiodicTraffic (true),
+    m_variableAperiodicPacketSize (false),
     m_aperiodicBaseInterval (MilliSeconds (50)),
     m_aperiodicExponentialMean (MilliSeconds (50)),
     m_enablePerceptionDemand (false),
@@ -333,6 +336,7 @@ BsmApplication::Setup (Ipv4InterfaceContainer & i,
 
   m_unirv = CreateObject<UniformRandomVariable> ();
   m_aperiodicIntervalRv = CreateObject<ExponentialRandomVariable> ();
+  m_aperiodicPacketSizeRv = CreateObject<UniformRandomVariable> ();
 
   m_TotalSimTime = totalTime;
   m_wavePacketSize = wavePacketSize;
@@ -355,6 +359,8 @@ BsmApplication::Setup (Ipv4InterfaceContainer & i,
   m_adhocTxInterfaces = &i;
   m_nodeId = nodeId;
   m_txMaxDelay = txMaxDelay;
+  m_variableAperiodicPacketSize =
+    RunNumber::GetInstance ().GetVariablePacketSizeEna ();
 }
 
 void
@@ -471,7 +477,15 @@ BsmApplication::GenerateAperiodicTraffic ()
 
   if (m_nodesMoving->at (txNodeId) != 0)
     {
-      Ptr<Packet> packet = Create<Packet> (m_wavePacketSize);
+      // Match the LAHMAC traffic model: periodic BSMs remain fixed-size while
+      // an aperiodic payload is selected uniformly from 200..1200 B in 200 B
+      // steps when variable packet sizing is enabled.
+      uint32_t packetSize = m_wavePacketSize;
+      if (m_variableAperiodicPacketSize)
+        {
+          packetSize = 200 * (m_aperiodicPacketSizeRv->GetInteger (0, 5) + 1);
+        }
+      Ptr<Packet> packet = Create<Packet> (packetSize);
       BsmTimeTag timeTag;
       timeTag.setSendingTimeUs (
         static_cast<uint32_t> (Simulator::Now ().GetMicroSeconds ()));
@@ -499,9 +513,10 @@ BsmApplication::GenerateAperiodicTraffic ()
       const int sent = socket->Send (packet);
       NS_LOG_DEBUG ("[AperiodicSend] node=" << txNodeId
                     << " nowUs=" << Simulator::Now ().GetMicroSeconds ()
+                    << " packetSize=" << packetSize
                     << " device=" << (usingCsma ? "CSMA" : "TDMA")
                     << " sent=" << sent);
-      if (sent != static_cast<int> (m_wavePacketSize))
+      if (sent != static_cast<int> (packetSize))
         {
           if (usingCsma)
             {
@@ -516,7 +531,7 @@ BsmApplication::GenerateAperiodicTraffic ()
       EnsureCounterSize (static_cast<uint32_t> (txNodeId));
       ++g_aperiodicNodeTx[txNodeId];
       m_aperiodicStats->IncTxPktCount ();
-      m_aperiodicStats->IncTxByteCount (m_wavePacketSize);
+      m_aperiodicStats->IncTxByteCount (packetSize);
       CountExpectedReceivers (txNode, m_aperiodicStats);
     }
 
@@ -741,11 +756,14 @@ BsmApplication::AssignStreams (int64_t streamIndex)
 
   NS_ASSERT (m_unirv);  // should be set by Setup() prevoiusly
   NS_ASSERT (m_aperiodicIntervalRv);
+  NS_ASSERT (m_aperiodicPacketSizeRv);
   m_unirv->SetStream (streamIndex);
   // Keep the pre-existing periodic stream sequence (0..N-1) unchanged and
   // place the new aperiodic streams in the following non-overlapping block.
   m_aperiodicIntervalRv->SetStream (
     streamIndex + static_cast<int64_t> (m_adhocTxInterfaces->GetN ()));
+  m_aperiodicPacketSizeRv->SetStream (
+    streamIndex + 2 * static_cast<int64_t> (m_adhocTxInterfaces->GetN ()));
 
   return 1;
 }

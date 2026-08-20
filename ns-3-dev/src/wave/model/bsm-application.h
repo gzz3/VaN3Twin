@@ -201,6 +201,7 @@ private:
   std::vector<int> * m_nodesMoving; ///< nodes moving
   Ptr<UniformRandomVariable> m_unirv; ///< random variable
   Ptr<ExponentialRandomVariable> m_aperiodicIntervalRv; ///< aperiodic interval RNG
+  Ptr<UniformRandomVariable> m_aperiodicPacketSizeRv; ///< aperiodic packet-size RNG
   int m_nodeId; ///< node ID
   /// WAVE channel access mode.  0=continuous PHY; 1=channel-switching
   int m_chAccessMode;
@@ -220,6 +221,7 @@ private:
   Ptr<Socket> m_tdmaSocket; ///< socket bound to the TDMA device
   Ptr<Socket> m_csmaSocket; ///< socket bound to the CSMA device
   bool m_enableAperiodicTraffic;
+  bool m_variableAperiodicPacketSize;
   Time m_aperiodicBaseInterval;
   Time m_aperiodicExponentialMean;
   bool m_enablePerceptionDemand;

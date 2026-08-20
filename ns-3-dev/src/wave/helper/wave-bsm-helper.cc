@@ -159,11 +159,11 @@ WaveBsmHelper::AssignStreams (NodeContainer c, int64_t stream)
             }
         }
     }
-  // Each BsmApplication reserves its original periodic stream plus one
-  // aperiodic interval stream.  The application places the latter in a
-  // second contiguous block so adding aperiodic traffic does not renumber
-  // the existing periodic streams.
-  return 2 * (currentStream - stream);
+  // Each BsmApplication reserves its original periodic stream, one aperiodic
+  // interval stream, and one aperiodic packet-size stream.  The application
+  // places them in three contiguous blocks so the existing periodic streams
+  // keep their original numbers.
+  return 3 * (currentStream - stream);
 }
 
 std::vector<int>&

@@ -36,6 +36,7 @@
 #include "ocb-wifi-mac.h"
 #include "vendor-specific-action.h"
 #include "higher-tx-tag.h"
+#include "ns3/AperiodicTag.h"
 #include "ns3/tdma-satmac.h"
 #include "ns3/wifi-net-device.h"
 #include "ns3/wifi-mac-queue-item.h"
@@ -313,6 +314,23 @@ void
 OcbWifiMac::Enqueue (Ptr<Packet> packet, Mac48Address to)
 {
   NS_LOG_FUNCTION (this << packet << to);
+
+  // A CSMA radio is an OCB mac without a TdmaSatmac.  It carries aperiodic
+  // traffic only.  During a slot-group window the IPv4 limited-broadcast
+  // logic re-broadcasts this node's periodic BSMs to the CSMA device (both
+  // radios share one IP), so without this guard the same periodic uid would
+  // be transmitted over both channels and counted twice at the receivers,
+  // pushing PDR above 1.  Drop periodic packets here instead.
+  if (DynamicCast<TdmaSatmac> (m_tdma) == 0)
+    {
+      AperiodicTag aperiodicTag;
+      if (!packet->PeekPacketTag (aperiodicTag))
+        {
+          NS_LOG_LOGIC ("CSMA radio drops non-aperiodic packet");
+          return;
+        }
+    }
+
   if (GetWifiRemoteStationManager ()->IsBrandNew (to))
     {
       //In ad hoc mode, we assume that every destination supports all
