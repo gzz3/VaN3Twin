@@ -182,6 +182,15 @@ gitignorer.sh
 /src/automotive/examples/v2v-student-application-80211p.cc
 /src/automotive/examples/v2v-student-application-80211p-sol.cc
 
+# The LOS/NLOS helper is a public automotive header referenced by optional
+# propagation code. Keep it available in clones even when the automotive
+# module is not enabled by a particular local CMake configuration.
+!/src/automotive/
+!/src/automotive/model/
+!/src/automotive/model/LOS-NLOS/
+!/src/automotive/model/LOS-NLOS/los_nlos.cc
+!/src/automotive/model/LOS-NLOS/los_nlos.h
+
 # Other ns-3-dev files
 /.lock-ns3_*_build
 /cmake-cache/
