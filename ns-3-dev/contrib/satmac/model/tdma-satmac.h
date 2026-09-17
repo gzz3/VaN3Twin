@@ -151,6 +151,16 @@ public:
   uint32_t GetPerceptionDropTimeoutCount (void) const;
   uint32_t GetPerceptionQueueDepth (void) const;
   Time GetPerceptionTotalWaitTime (void) const;
+  uint32_t GetPerceptionResourceHoldFrames (void) const;
+  uint32_t GetPerceptionIdleFrameCount (void) const;
+  uint32_t GetPerceptionResourceReleaseCount (void) const;
+  int GetCommunicationSlotNum (void) const;
+  int GetPerceptionSlotNum (void) const;
+  bool IsPerceptionSlotValid (void) const;
+  int GetSlotResourceDemandType (int slot) const;
+  uint32_t GetReceivedPerceptionFiSlotCount (void) const;
+  uint32_t GetKnownPerceptionSlotCount (void) const;
+  std::string GetKnownPerceptionSlotSummary (void) const;
   void SetPerceptionReadCallback (Callback<void, int, Time> cb);
 
   void Receive (Ptr<Packet> packet, const WifiMacHeader *hdr);
@@ -557,6 +567,12 @@ uint32_t perception_drop_queue_full_count_;
 uint32_t perception_drop_timeout_count_;
 Time perception_total_wait_time_;
 Callback<void, int, Time> m_perceptionReadCallback;
+int perception_slot_num_; //当前节点本地选出来的感知 slot 编号
+bool perception_slot_valid_;  //这个感知 slot 当前是否有效
+uint32_t received_perception_fi_slot_count_;
+uint32_t perception_resource_hold_frames_;
+uint32_t perception_idle_frame_count_;
+uint32_t perception_resource_release_count_;
 
 double frameadj_cut_ratio_ths_;
 double frameadj_cut_ratio_ehs_;
@@ -629,6 +645,16 @@ private:
   bool HasPendingPerceptionRequest (void);
   bool ExecutePendingPerceptionRequest (void);
   void ReadPerceptionData (void);
+  void ClearLocalPerceptionResourceMark (void);
+  void MarkLocalCommunicationResourceSlot (void);
+  void MarkLocalPerceptionResourceSlot (void);
+  void ApplyReceivedResourceDemandType (slot_tag& localTag,
+                                        const slot_tag& recvTag) const;
+  bool IsSlotAvailableForLocalPerception (int slot) const;
+  bool IsSlotFreeForSlotGroup (int slot) const;
+  int DeterminePerceptionResourceSlot (void);
+  void UpdateLocalPerceptionSlot (void);
+  bool TryExecuteLocalPerceptionSlot (void);
 
 	std::string m_channel_utilization_OutFile;
 

@@ -142,6 +142,17 @@ FiHeader::FiHeader (uint32_t framelength, int global_sti, slot_tag *fi_local)
 			buffer =(unsigned char)(fi_local[i].sti>>(8*j));
 			setvalue(buffer, 8, m_buffer, byte_pos, bit_pos);
 		}
+
+		//resource demand type
+		ResourceDemandType resource_demand_type = fi_local[i].resource_demand_type;
+		if (fi_local[i].busy == SLOT_FREE) {
+			resource_demand_type = RESOURCE_DEMAND_NONE;
+		} else if (resource_demand_type == RESOURCE_DEMAND_NONE) {
+			resource_demand_type = RESOURCE_DEMAND_COMMUNICATION;
+		}
+		buffer = static_cast<unsigned char>(resource_demand_type);
+		setvalue(buffer, BIT_LENGTH_RESOURCE_DEMAND_TYPE, m_buffer, byte_pos, bit_pos);
+
 		//count
 		unsigned char tmpbitmask = 0xff;
 		tmpbitmask = ~((tmpbitmask >> BIT_LENGTH_COUNT)<<BIT_LENGTH_COUNT);
@@ -334,6 +345,15 @@ void FiHeader::decode_slot_tag(unsigned int &byte_pos,unsigned int &bit_pos, int
 	//sti
 	value=this->decode_value(byte_pos,bit_pos,BIT_LENGTH_STI);
 	fi_local[slot_pos].sti = (unsigned int)value;
+
+	//resource demand type
+	value=this->decode_value(byte_pos,bit_pos,BIT_LENGTH_RESOURCE_DEMAND_TYPE);
+	if (value <= RESOURCE_DEMAND_PERCEPTION) {
+		fi_local[slot_pos].resource_demand_type =
+			static_cast<ResourceDemandType>(value);
+	} else {
+		fi_local[slot_pos].resource_demand_type = RESOURCE_DEMAND_NONE;
+	}
 
 	//count
 	value=this->decode_value(byte_pos,bit_pos,BIT_LENGTH_COUNT);

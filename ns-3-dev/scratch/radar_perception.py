@@ -55,12 +55,24 @@ class RadarSensor:
         self.detections = latest
 
     def destroy(self):
-        if self.sensor and self.sensor.is_alive:
-            self.sensor.destroy()
+        if not self.sensor:
+            return
+        try:
+            if self.sensor.is_alive:
+                self.sensor.stop()
+                self.sensor.destroy()
+        except RuntimeError as exc:
+            print(f"[CARLA-CLEANUP-WARN] radarDestroy={exc}")
+        finally:
+            self.sensor = None
 
 
 class RadarPerceptionManager:
     """Manage vehicle-radar pairs and keep a shared latest-data buffer."""
+
+    CONTROLLED_MULTILANE_ROAD_ID = 40
+    CONTROLLED_MULTILANE_SECTION_ID = 0
+    CONTROLLED_MULTILANE_LANE_IDS = [-7, -6, -5, -4, -3]
 
     def __init__(self, world, radar_config):
         self.world = world
@@ -69,6 +81,208 @@ class RadarPerceptionManager:
         self.radars = {}
         self.buffer = {}
         self.tick_count = 0
+        self.spawned_vehicle_ids = set()
+        self.first_vehicle_transform = None
+        self.spectator_follow_every_tick = False
+
+    @staticmethod
+    def _format_location(location):
+        return "x={:.2f}, y={:.2f}, z={:.2f}".format(location.x, location.y, location.z)
+
+    @staticmethod
+    def _waypoint_section_id(waypoint):
+        return getattr(waypoint, "section_id", 0)
+
+    @staticmethod
+    def _copy_spawn_transform_from_waypoint(waypoint):
+        transform = waypoint.transform
+        return carla.Transform(
+            carla.Location(
+                x=transform.location.x,
+                y=transform.location.y,
+                z=transform.location.z + 0.30,
+            ),
+            transform.rotation,
+        )
+
+    def build_multilane_spawn_transforms(self, num_vehicles, spacing_m=40.0):
+        """Build spawn transforms on a fixed multi-lane Town06 road candidate."""
+        carla_map = self.world.get_map()
+        sample_distance_m = 2.0
+        lane_waypoints = {lane_id: [] for lane_id in self.CONTROLLED_MULTILANE_LANE_IDS}
+
+        for waypoint in carla_map.generate_waypoints(sample_distance_m):
+            if waypoint.lane_type != carla.LaneType.Driving:
+                continue
+            if waypoint.is_junction:
+                continue
+            if waypoint.road_id != self.CONTROLLED_MULTILANE_ROAD_ID:
+                continue
+            if self._waypoint_section_id(waypoint) != self.CONTROLLED_MULTILANE_SECTION_ID:
+                continue
+            if waypoint.lane_id not in lane_waypoints:
+                continue
+            lane_waypoints[waypoint.lane_id].append(waypoint)
+
+        available_lane_ids = [
+            lane_id
+            for lane_id in self.CONTROLLED_MULTILANE_LANE_IDS
+            if lane_waypoints[lane_id]
+        ]
+        if len(available_lane_ids) < 2:
+            print(
+                "[CARLA-SPAWN-WARN] mode=waypoint-multilane result=fallback reason=not-enough-lanes foundLanes={}".format(
+                    len(available_lane_ids)
+                )
+            )
+            return []
+
+        for lane_id in available_lane_ids:
+            lane_waypoints[lane_id].sort(key=lambda waypoint: waypoint.s)
+
+        capacity = 0
+        for lane_id in available_lane_ids:
+            samples = lane_waypoints[lane_id]
+            if not samples:
+                continue
+            lane_length_m = max(0.0, samples[-1].s - samples[0].s)
+            capacity += int(math.floor(lane_length_m / spacing_m))
+
+        print(
+            "[CARLA-SPAWN-MODE] mode=waypoint-multilane roadId={} sectionId={} lanes={} spacingM={:.1f} capacityApprox={} requested={}".format(
+                self.CONTROLLED_MULTILANE_ROAD_ID,
+                self.CONTROLLED_MULTILANE_SECTION_ID,
+                ",".join(str(lane_id) for lane_id in available_lane_ids),
+                spacing_m,
+                capacity,
+                num_vehicles,
+            )
+        )
+
+        transforms = []
+        lane_count = len(available_lane_ids)
+        start_margin_m = 8.0
+        for index in range(num_vehicles):
+            lane_index = index % lane_count
+            lane_id = available_lane_ids[lane_index]
+            index_in_lane = index // lane_count
+            samples = lane_waypoints[lane_id]
+
+            # A small per-lane longitudinal stagger avoids placing every lane's
+            # vehicle at exactly the same road station.  This keeps the scenario
+            # controlled but less artificial than a perfect grid.
+            target_s = (
+                samples[0].s
+                + start_margin_m
+                + lane_index * spacing_m / lane_count
+                + index_in_lane * spacing_m
+            )
+            selected = None
+            for waypoint in samples:
+                if waypoint.s >= target_s:
+                    selected = waypoint
+                    break
+            if selected is None:
+                print(
+                    "[CARLA-SPAWN-WARN] mode=waypoint-multilane result=partial reason=lane-too-short laneId={} generated={} requested={}".format(
+                        lane_id,
+                        len(transforms),
+                        num_vehicles,
+                    )
+                )
+                break
+
+            transforms.append(self._copy_spawn_transform_from_waypoint(selected))
+
+        return transforms
+
+    def build_waypoint_spawn_transforms(self, num_vehicles, spacing_m=40.0):
+        """Build spawn transforms by walking along a CARLA driving lane."""
+        carla_map = self.world.get_map()
+        spawn_points = carla_map.get_spawn_points()
+        if not spawn_points:
+            return []
+
+        multilane_transforms = self.build_multilane_spawn_transforms(num_vehicles, spacing_m)
+        if len(multilane_transforms) >= num_vehicles:
+            return multilane_transforms[:num_vehicles]
+
+        if multilane_transforms:
+            print(
+                "[CARLA-SPAWN-WARN] mode=waypoint-multilane result=fallback reason=partial availableTransforms={}".format(
+                    len(multilane_transforms)
+                )
+            )
+
+        base_transform = spawn_points[0]
+        base_waypoint = carla_map.get_waypoint(
+            base_transform.location,
+            project_to_road=True,
+            lane_type=carla.LaneType.Driving,
+        )
+        if base_waypoint is None:
+            print("[CARLA-SPAWN-MODE] mode=straight-fallback reason=no-driving-waypoint")
+            return [
+                carla.Transform(
+                    carla.Location(
+                        x=base_transform.location.x
+                        + index * spacing_m * math.cos(math.radians(base_transform.rotation.yaw)),
+                        y=base_transform.location.y
+                        + index * spacing_m * math.sin(math.radians(base_transform.rotation.yaw)),
+                        z=base_transform.location.z,
+                    ),
+                    base_transform.rotation,
+                )
+                for index in range(num_vehicles)
+            ]
+
+        print(
+            "[CARLA-SPAWN-MODE] mode=waypoint-single-lane spacingM={:.1f}".format(
+                spacing_m
+            )
+        )
+        print(
+            "[CARLA-SPAWN-BASE] location=({}) yawDeg={:.2f} roadId={} laneId={}".format(
+                self._format_location(base_waypoint.transform.location),
+                base_waypoint.transform.rotation.yaw,
+                base_waypoint.road_id,
+                base_waypoint.lane_id,
+            )
+        )
+
+        transforms = []
+        current_waypoint = base_waypoint
+        used_locations = []
+        for _ in range(num_vehicles):
+            transform = current_waypoint.transform
+            transforms.append(self._copy_spawn_transform_from_waypoint(current_waypoint))
+            used_locations.append(transform.location)
+
+            next_waypoints = current_waypoint.next(spacing_m)
+            if not next_waypoints:
+                break
+            current_waypoint = next_waypoints[0]
+
+        if len(transforms) < num_vehicles:
+            print(
+                "[CARLA-SPAWN-WARN] waypoint path produced {} of {} vehicles; filling from CARLA spawn points".format(
+                    len(transforms),
+                    num_vehicles,
+                )
+            )
+            for spawn_transform in spawn_points:
+                if len(transforms) >= num_vehicles:
+                    break
+                too_close = any(
+                    spawn_transform.location.distance(location) < spacing_m * 0.5
+                    for location in used_locations
+                )
+                if too_close:
+                    continue
+                transforms.append(spawn_transform)
+                used_locations.append(spawn_transform.location)
+
+        return transforms[:num_vehicles]
 
     def attach_to_existing_vehicles(self):
         actors = self.world.get_actors().filter("vehicle.*")
@@ -78,7 +292,7 @@ class RadarPerceptionManager:
             self.radars[vid] = RadarSensor(self.world, vehicle, self.radar_config)
             print(f"Attached radar to vehicle {vid}")
 
-    def spawn_vehicles(self, num_vehicles):
+    def spawn_vehicles(self, num_vehicles, autopilot=False, traffic_manager=None):
         blueprint_library = self.world.get_blueprint_library()
         vehicle_blueprints = blueprint_library.filter("vehicle.*")
         spawn_points = self.world.get_map().get_spawn_points()
@@ -103,48 +317,135 @@ class RadarPerceptionManager:
         #     self.radars[vid] = RadarSensor(self.world, vehicle, self.radar_config)
         #     print(f"Spawned vehicle {vid} and attached radar")
 
-        base_transform = spawn_points[0]
-        yaw_rad = math.radians(base_transform.rotation.yaw)
-        dx = 50.0 * math.cos(yaw_rad)
-        dy = 50.0 * math.sin(yaw_rad)
+        spawn_transforms = self.build_waypoint_spawn_transforms(num_vehicles)
+        if len(spawn_transforms) < num_vehicles:
+            print(
+                "[CARLA-SPAWN-ERROR] requested={} availableTransforms={}".format(
+                    num_vehicles,
+                    len(spawn_transforms),
+                )
+            )
 
-        fixed_transforms = [
-            carla.Transform(
-                carla.Location(
-                    x=base_transform.location.x,
-                    y=base_transform.location.y,
-                    z=base_transform.location.z,
-                ),
-                base_transform.rotation,
-            ),
-            carla.Transform(
-                carla.Location(
-                    x=base_transform.location.x + dx,
-                    y=base_transform.location.y + dy,
-                    z=base_transform.location.z,
-                ),
-                base_transform.rotation,
-            ),
-        ]
-
-        for index in range(min(num_vehicles, len(fixed_transforms))):
+        for index, spawn_transform in enumerate(spawn_transforms):
             blueprint = vehicle_blueprints[index % len(vehicle_blueprints)]
-            vehicle = self.world.try_spawn_actor(blueprint, fixed_transforms[index])
+            vehicle = self.world.try_spawn_actor(blueprint, spawn_transform)
             if vehicle is None:
-                print(f"Failed to spawn fixed vehicle {index}")
+                print(f"Failed to spawn waypoint vehicle {index}")
                 continue
 
-            vehicle.set_autopilot(False)
+            if autopilot:
+                try:
+                    vehicle.set_autopilot(True, traffic_manager.get_port())
+                except TypeError:
+                    vehicle.set_autopilot(True)
+                if traffic_manager is not None:
+                    try:
+                        traffic_manager.auto_lane_change(vehicle, False)
+                        traffic_manager.vehicle_percentage_speed_difference(vehicle, 0.0)
+                    except RuntimeError as exc:
+                        print(f"[CARLA-AUTOPILOT] vehicleIndex={index} configWarning={exc}")
+            else:
+                vehicle.set_autopilot(False)
+
             vid = vehicle.id
             self.vehicles[vid] = vehicle
+            self.spawned_vehicle_ids.add(vid)
+            if self.first_vehicle_transform is None:
+                self.first_vehicle_transform = spawn_transform
             self.radars[vid] = RadarSensor(self.world, vehicle, self.radar_config)
-            print(f"Spawned fixed vehicle {vid} and attached radar at {fixed_transforms[index].location}")
+            spawn_waypoint = self.world.get_map().get_waypoint(
+                spawn_transform.location,
+                project_to_road=True,
+                lane_type=carla.LaneType.Driving,
+            )
+            road_id = spawn_waypoint.road_id if spawn_waypoint else "unknown"
+            lane_id = spawn_waypoint.lane_id if spawn_waypoint else "unknown"
+            print(
+                "[CARLA-VEHICLE] id={} index={} roadId={} laneId={} location=({}) yawDeg={:.2f} autopilot={} radar=attached".format(
+                    vid,
+                    index,
+                    road_id,
+                    lane_id,
+                    self._format_location(spawn_transform.location),
+                    spawn_transform.rotation.yaw,
+                    1 if autopilot else 0,
+                )
+            )
+
+    def focus_spectator_on_first_vehicle(self, use_current_transform=False, log=True):
+        if not self.vehicles:
+            if log:
+                print("[CARLA-SPECTATOR] result=skip reason=no-managed-vehicles")
+            return
+
+        first_vehicle_id = next(iter(self.vehicles))
+        vehicle = self.vehicles.get(first_vehicle_id)
+        if vehicle is None:
+            if log:
+                print("[CARLA-SPECTATOR] result=skip reason=missing-follow-vehicle")
+            return
+        try:
+            if not vehicle.is_alive:
+                if log:
+                    print("[CARLA-SPECTATOR] result=skip reason=dead-follow-vehicle")
+                return
+        except RuntimeError as exc:
+            if log:
+                print(f"[CARLA-SPECTATOR] result=skip reason=invalid-follow-vehicle error={exc}")
+            return
+
+        vehicle_transform = None
+        if use_current_transform:
+            try:
+                vehicle_transform = vehicle.get_transform()
+            except RuntimeError as exc:
+                if log:
+                    print(f"[CARLA-SPECTATOR] result=skip reason=get-transform-failed error={exc}")
+                return
+        if vehicle_transform is None:
+            vehicle_transform = self.first_vehicle_transform
+        if vehicle_transform is None:
+            try:
+                vehicle_transform = vehicle.get_transform()
+            except RuntimeError as exc:
+                if log:
+                    print(f"[CARLA-SPECTATOR] result=skip reason=get-transform-failed error={exc}")
+                return
+        yaw_rad = math.radians(vehicle_transform.rotation.yaw)
+
+        spectator_location = carla.Location(
+            x=vehicle_transform.location.x - 12.0 * math.cos(yaw_rad),
+            y=vehicle_transform.location.y - 12.0 * math.sin(yaw_rad),
+            z=vehicle_transform.location.z + 8.0,
+        )
+        spectator_rotation = carla.Rotation(
+            pitch=-25.0,
+            yaw=vehicle_transform.rotation.yaw,
+            roll=0.0,
+        )
+        try:
+            self.world.get_spectator().set_transform(
+                carla.Transform(spectator_location, spectator_rotation)
+            )
+        except RuntimeError as exc:
+            if log:
+                print(f"[CARLA-SPECTATOR] result=skip reason=set-transform-failed error={exc}")
+            return
+        if log:
+            print(
+                "[CARLA-SPECTATOR] result=ok followVehicleId={} location=({})".format(
+                    first_vehicle_id,
+                    self._format_location(spectator_location),
+                )
+            )
 
     def on_tick(self):
         self.tick_count += 1
         timestamp_ms = int(self.tick_count * 50)
+        if self.spectator_follow_every_tick:
+            self.focus_spectator_on_first_vehicle(use_current_transform=True, log=False)
         new_buffer = {}
-        for vid, radar in self.radars.items():
+        for vid, radar in list(self.radars.items()):
             new_buffer[vid] = {
                 "timestamp": timestamp_ms,
                 "detections": list(radar.detections),
@@ -173,11 +474,23 @@ class RadarPerceptionManager:
                 )
 
     def destroy_all(self):
-        for radar in self.radars.values():
+        self.spectator_follow_every_tick = False
+        for radar in list(self.radars.values()):
             radar.destroy()
+        for vid in list(self.spawned_vehicle_ids):
+            vehicle = self.vehicles.get(vid)
+            if not vehicle:
+                continue
+            try:
+                if vehicle.is_alive:
+                    vehicle.destroy()
+            except RuntimeError as exc:
+                print(f"[CARLA-CLEANUP-WARN] vehicleId={vid} vehicleDestroy={exc}")
         self.radars.clear()
         self.vehicles.clear()
         self.buffer.clear()
+        self.spawned_vehicle_ids.clear()
+        self.first_vehicle_transform = None
 
 
 class CarlaAdapterServicer(carla_pb2_grpc.CarlaAdapterServicer):
@@ -214,9 +527,18 @@ class CarlaAdapterServicer(carla_pb2_grpc.CarlaAdapterServicer):
             context.set_details(f"Vehicle {vehicle_id} not found")
             return carla_pb2.Vehicle()
 
-        location = vehicle.get_location()
-        velocity = vehicle.get_velocity()
-        transform = vehicle.get_transform()
+        try:
+            if not vehicle.is_alive:
+                context.set_code(grpc.StatusCode.NOT_FOUND)
+                context.set_details(f"Vehicle {vehicle_id} is not alive")
+                return carla_pb2.Vehicle()
+            location = vehicle.get_location()
+            velocity = vehicle.get_velocity()
+            transform = vehicle.get_transform()
+        except RuntimeError as exc:
+            context.set_code(grpc.StatusCode.NOT_FOUND)
+            context.set_details(f"Vehicle {vehicle_id} is invalid: {exc}")
+            return carla_pb2.Vehicle()
 
         return carla_pb2.Vehicle(
             id=vehicle.id,
@@ -285,12 +607,35 @@ def main():
     parser.add_argument("--grpc-port", type=int, default=1337, help="gRPC server port")
     parser.add_argument("--town", default="", help="Optional CARLA town to load, e.g. Town06")
     parser.add_argument("--num-vehicles", type=int, default=4, help="Vehicles to spawn if the world is empty")
+    parser.add_argument(
+        "--autopilot",
+        action="store_true",
+        help="Enable CARLA Traffic Manager autopilot for spawned vehicles",
+    )
+    parser.add_argument(
+        "--traffic-manager-port",
+        type=int,
+        default=8000,
+        help="CARLA Traffic Manager port used when --autopilot is enabled",
+    )
+    parser.add_argument(
+        "--spectator-follow-every-tick",
+        action="store_true",
+        default=True,
+        help="Continuously move the CARLA spectator camera behind the first managed vehicle. This is enabled by default.",
+    )
+    parser.add_argument(
+        "--no-spectator-follow",
+        action="store_true",
+        help="Disable CARLA spectator camera following",
+    )
     args = parser.parse_args()
 
     print(f"Connecting to CARLA at {args.host}:{args.port}...")
     client = carla.Client(args.host, args.port)
     client.set_timeout(10.0)
     world = client.load_world(args.town) if args.town else client.get_world()
+    print(f"[CARLA-MAP] name={world.get_map().name}")
 
     settings = world.get_settings()
     settings.synchronous_mode = True
@@ -298,9 +643,25 @@ def main():
     world.apply_settings(settings)
     print("Synchronous mode enabled with 50 ms ticks")
 
+    traffic_manager = None
+    if args.autopilot:
+        traffic_manager = client.get_trafficmanager(args.traffic_manager_port)
+        traffic_manager.set_synchronous_mode(True)
+        traffic_manager.set_global_distance_to_leading_vehicle(10.0)
+        print(
+            "[CARLA-AUTOPILOT] enabled=1 trafficManagerPort={}".format(
+                args.traffic_manager_port
+            )
+        )
+    else:
+        print("[CARLA-AUTOPILOT] enabled=0")
+
     manager = RadarPerceptionManager(
         world,
         radar_config={"horizontal_fov": 30, "vertical_fov": 20, "range": 100},
+    )
+    manager.spectator_follow_every_tick = (
+        args.spectator_follow_every_tick and not args.no_spectator_follow
     )
     # Legacy behavior: if the world already has vehicles, attach radar to them.
     #
@@ -309,8 +670,23 @@ def main():
     #     print(f"No existing vehicles found, spawning {args.num_vehicles} vehicles...")
     #     manager.spawn_vehicles(args.num_vehicles)
 
-    print(f"Spawning {args.num_vehicles} fixed vehicle(s) with 50 m spacing...")
-    manager.spawn_vehicles(args.num_vehicles)
+    print(
+        "Spawning {} waypoint-spaced vehicle(s) with about 40 m spacing... mode={}".format(
+            args.num_vehicles,
+            "dynamic-autopilot" if args.autopilot else "static",
+        )
+    )
+    manager.spawn_vehicles(args.num_vehicles, args.autopilot, traffic_manager)
+
+    # Warm up the CARLA world once after spawning actors.  Without this first
+    # synchronous tick, a client that immediately queries newly spawned vehicles
+    # may occasionally observe the default transform (0, 0, 0) before CARLA has
+    # published the actor state.
+    world.tick()
+    print("[CARLA-WARMUP] result=ok ticks=1")
+
+    if not args.no_spectator_follow:
+        manager.focus_spectator_on_first_vehicle()
 
     stop_event = threading.Event()
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
@@ -331,6 +707,8 @@ def main():
     finally:
         server.stop(grace=5)
         manager.destroy_all()
+        if traffic_manager is not None:
+            traffic_manager.set_synchronous_mode(False)
         settings = world.get_settings()
         settings.synchronous_mode = False
         world.apply_settings(settings)

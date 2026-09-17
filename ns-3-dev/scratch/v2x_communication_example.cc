@@ -427,6 +427,7 @@ main (int argc, char* argv[])
 #include <ns3/multi-model-spectrum-channel.h>
 #include "ns3/ns2-mobility-helper.h"
 #include <algorithm>
+#include <chrono>
 #include <cfloat>
 #include <cmath>
 #include <iomanip>
@@ -518,6 +519,10 @@ double txPower = 6.7;                // Transmission power in dBm
 double rxSensitivity = -85.0;        // Receive sensitivity in dBm
 double pdrRangeMeters = 150.0;        // Distance used by periodic/aperiodic PDR statistics
 int testdistance = 150;
+std::string scenarioMode = "trace";   // trace: original large mobility traces; small-static: generated small scenario; carla: CARLA-driven scenario
+double smallStaticNodeSpacingMeters = 50.0;
+uint32_t smallStaticLaneCount = 1;
+double smallStaticLaneWidthMeters = 3.5;
 
 
 int run_num = 0;
@@ -545,7 +550,7 @@ double g_aperiodicBaseIntervalMs = 50.0;
 double g_aperiodicExponentialMeanMs = 50.0;
 bool g_enablePerceptionDemand = false;
 double g_perceptionIntervalMs = 100.0;
-double g_perceptionFirstDelayMs = 5.0;
+double g_perceptionFirstDelayMs = 1100.0;
 bool g_enableCarlaPerception = false;
 std::string g_carlaGrpcHost = "localhost";
 uint32_t g_carlaGrpcPort = 1337;
@@ -579,7 +584,6 @@ std::string bldgFile;// = "src/wave/examples/9gong/buildings.xml";
 
 static uint32_t g_statusPeriodSeconds = 1;
 static bool g_writeDelaySamples = false;
-static bool g_printAperiodicAccessStats = false;
 
 struct TrafficTotals
 {
@@ -610,10 +614,20 @@ static std::map<Mac48Address, Ptr<Node>> g_collisionSenderNodes;
 // Urban scenario: keep collision accounting on the same 150 m spatial scope
 // used by the periodic/aperiodic PDR statistics.
 static constexpr double g_collisionRangeMeters = 150.0;
+
+struct CarlaMobilityBinding
+{
+  uint32_t nodeIndex = 0;
+  int vehicleId = -1;
+  Vector initialNs3Position = Vector (0.0, 0.0, 0.0);
+  Vector initialCarlaPosition = Vector (0.0, 0.0, 0.0);
+};
+
 static std::vector<Ptr<TdmaSatmac>> g_perceptionSatmacs;
 static std::unique_ptr<carla::CarlaAdapter::Stub> g_carlaStub;
 static std::vector<int> g_nodeIndexToVehicleId;
 static std::unordered_map<int, int> g_stiToVehicleId;
+static std::vector<CarlaMobilityBinding> g_carlaMobilityBindings;
 static uint32_t g_carlaStepOkCount = 0;
 static uint32_t g_carlaStepFailCount = 0;
 static uint32_t g_carlaMobilitySyncOkCount = 0;
@@ -624,6 +638,8 @@ static uint32_t g_carlaPerceptionLastDetectionCount = 0;
 static int64_t g_carlaPerceptionLastRadarTimestampMs = -1;
 static Vector g_carlaLastSyncedNode0Position = Vector (0.0, 0.0, 0.0);
 static bool g_carlaHasSyncedNode0Position = false;
+static int64_t g_carlaLastMobilitySyncTimeMs = -1;
+static double g_carlaMaxPlanarShiftMeters = 0.0;
 
 static bool
 IsLahmacCollisionReason (WifiPhyRxfailureReason reason)
@@ -700,6 +716,18 @@ static void PrintCarlaPerceptionBinding (void);
 static void ScheduleNextCarlaTimeStep (void);
 static void AdvanceCarlaTimeStep (void);
 static void SyncCarlaMobilityToNs3 (void);
+static void PrintCarlaPerceptionSummary (void);
+static void FinishCarlaPerception (void);
+static bool IsCarlaScenario (void);
+static void PrintMobilitySample (const std::string& label);
+
+static double
+PlanarDistance (const Vector& a, const Vector& b)
+{
+  const double dx = a.x - b.x;
+  const double dy = a.y - b.y;
+  return std::sqrt (dx * dx + dy * dy);
+}
 
 void
 HandlePerceptionRead (int globalSti, Time now)
@@ -725,6 +753,8 @@ HandlePerceptionRead (int globalSti, Time now)
   request.set_num (it->second);
   carla::RadarData radarData;
   grpc::ClientContext clientContext;
+  clientContext.set_deadline (std::chrono::system_clock::now () +
+                              std::chrono::seconds (2));
   grpc::Status status = g_carlaStub->GetRadarData (&clientContext, request, &radarData);
   if (!status.ok ())
     {
@@ -763,6 +793,9 @@ InitializeCarlaPerceptionBinding (void)
       g_carlaPerceptionLastDetectionCount = 0;
       g_carlaPerceptionLastRadarTimestampMs = -1;
       g_carlaHasSyncedNode0Position = false;
+      g_carlaLastMobilitySyncTimeMs = -1;
+      g_carlaMaxPlanarShiftMeters = 0.0;
+      g_carlaMobilityBindings.clear ();
       return true;
     }
 
@@ -773,6 +806,8 @@ InitializeCarlaPerceptionBinding (void)
 
   google::protobuf::Empty empty;
   grpc::ClientContext clientContext;
+  clientContext.set_deadline (std::chrono::system_clock::now () +
+                              std::chrono::seconds (2));
   carla::ActorIds actorIds;
   grpc::Status status = g_carlaStub->GetManagedActorsIds (&clientContext, empty, &actorIds);
   if (!status.ok ())
@@ -794,6 +829,7 @@ InitializeCarlaPerceptionBinding (void)
 
   g_nodeIndexToVehicleId.assign (allNodesCon.GetN (), -1);
   g_stiToVehicleId.clear ();
+  g_carlaMobilityBindings.clear ();
   g_carlaStepOkCount = 0;
   g_carlaStepFailCount = 0;
   g_carlaMobilitySyncOkCount = 0;
@@ -803,6 +839,8 @@ InitializeCarlaPerceptionBinding (void)
   g_carlaPerceptionLastDetectionCount = 0;
   g_carlaPerceptionLastRadarTimestampMs = -1;
   g_carlaHasSyncedNode0Position = false;
+  g_carlaLastMobilitySyncTimeMs = -1;
+  g_carlaMaxPlanarShiftMeters = 0.0;
   for (uint32_t i = 0; i < allNodesCon.GetN (); ++i)
     {
       int vehicleId = actorIds.actorid (i);
@@ -818,9 +856,54 @@ InitializeCarlaPerceptionBinding (void)
         }
 
       g_stiToVehicleId[satmac->GetGlobalSti ()] = vehicleId;
+
+      Ptr<Node> node = allNodesCon.Get (i);
+      Ptr<MobilityModel> mobility = node ? node->GetObject<MobilityModel> () : 0;
+      if (mobility == 0)
+        {
+          std::ostringstream oss;
+          oss << "Missing MobilityModel for node index " << i;
+          NS_FATAL_ERROR (oss.str ());
+          return false;
+        }
+
+      carla::Number vehicleRequest;
+      vehicleRequest.set_num (vehicleId);
+      carla::Vehicle vehicle;
+      grpc::ClientContext vehicleContext;
+      vehicleContext.set_deadline (std::chrono::system_clock::now () +
+                                   std::chrono::seconds (2));
+      grpc::Status vehicleStatus =
+        g_carlaStub->GetManagedActorById (&vehicleContext, vehicleRequest, &vehicle);
+      if (!vehicleStatus.ok ())
+        {
+          std::ostringstream oss;
+          oss << "GetManagedActorById failed during CARLA binding for node index "
+              << i << " vehicleId=" << vehicleId
+              << " error=" << vehicleStatus.error_message ();
+          NS_FATAL_ERROR (oss.str ());
+          return false;
+        }
+
+      CarlaMobilityBinding binding;
+      binding.nodeIndex = i;
+      binding.vehicleId = vehicleId;
+      binding.initialCarlaPosition = Vector (vehicle.location ().x (),
+                                             vehicle.location ().y (),
+                                             vehicle.location ().z ());
+      if (IsCarlaScenario ())
+        {
+          mobility->SetPosition (binding.initialCarlaPosition);
+        }
+      binding.initialNs3Position = mobility->GetPosition ();
+      g_carlaMobilityBindings.push_back (binding);
     }
 
   PrintCarlaPerceptionBinding ();
+  if (IsCarlaScenario ())
+    {
+      PrintMobilitySample ("ScenarioNodesFromCarla(sample):");
+    }
   ScheduleNextCarlaTimeStep ();
   return true;
 }
@@ -835,12 +918,18 @@ PrintCarlaPerceptionBinding (void)
 
   std::ostringstream oss;
   oss << "Perception CARLA binding:";
-  for (uint32_t i = 0; i < g_perceptionSatmacs.size (); ++i)
+  const uint32_t sampleCount =
+    std::min<uint32_t> (5, static_cast<uint32_t> (g_perceptionSatmacs.size ()));
+  for (uint32_t i = 0; i < sampleCount; ++i)
     {
       Ptr<TdmaSatmac> satmac = g_perceptionSatmacs[i];
       oss << " node" << i
           << "(sti=" << (satmac ? satmac->GetGlobalSti () : -1) << ")"
           << "->vehicle" << g_nodeIndexToVehicleId[i];
+    }
+  if (g_perceptionSatmacs.size () > sampleCount)
+    {
+      oss << " ... totalNodes=" << g_perceptionSatmacs.size ();
     }
   std::cout << oss.str () << std::endl;
 }
@@ -886,48 +975,55 @@ AdvanceCarlaTimeStep (void)
 static void
 SyncCarlaMobilityToNs3 (void)
 {
-  if (!g_enableCarlaPerception || !g_carlaStub)
+  if (!g_enableCarlaPerception || !g_carlaStub || g_carlaMobilityBindings.empty ())
     {
       return;
     }
 
   bool allOk = true;
-  for (uint32_t i = 0; i < allNodesCon.GetN (); ++i)
+  for (const CarlaMobilityBinding& binding : g_carlaMobilityBindings)
     {
-      if (i >= g_nodeIndexToVehicleId.size () || g_nodeIndexToVehicleId[i] < 0)
-        {
-          allOk = false;
-          continue;
-        }
-
       carla::Number request;
-      request.set_num (g_nodeIndexToVehicleId[i]);
+      request.set_num (binding.vehicleId);
       carla::Vehicle vehicle;
       grpc::ClientContext clientContext;
+      clientContext.set_deadline (std::chrono::system_clock::now () +
+                                  std::chrono::seconds (2));
       grpc::Status status = g_carlaStub->GetManagedActorById (&clientContext, request, &vehicle);
       if (!status.ok ())
         {
           allOk = false;
-          NS_LOG_WARN ("GetManagedActorById failed for node" << i
-                       << " vehicleId=" << g_nodeIndexToVehicleId[i]
+          NS_LOG_WARN ("GetManagedActorById failed for node" << binding.nodeIndex
+                       << " vehicleId=" << binding.vehicleId
                        << " error=" << status.error_message ());
           continue;
         }
 
-      Ptr<Node> node = allNodesCon.Get (i);
+      Ptr<Node> node = allNodesCon.Get (binding.nodeIndex);
       Ptr<MobilityModel> mobility = node ? node->GetObject<MobilityModel> () : 0;
       if (mobility == 0)
         {
           allOk = false;
-          NS_LOG_WARN ("Missing MobilityModel for node" << i);
+          NS_LOG_WARN ("Missing MobilityModel for node" << binding.nodeIndex);
           continue;
         }
 
-      Vector syncedPosition (vehicle.location ().x (),
-                             vehicle.location ().y (),
-                             vehicle.location ().z ());
+      const Vector currentCarlaPosition (vehicle.location ().x (),
+                                         vehicle.location ().y (),
+                                         vehicle.location ().z ());
+      const Vector syncedPosition = IsCarlaScenario ()
+        ? currentCarlaPosition
+        : Vector (
+            binding.initialNs3Position.x +
+              (currentCarlaPosition.x - binding.initialCarlaPosition.x),
+            binding.initialNs3Position.y +
+              (currentCarlaPosition.y - binding.initialCarlaPosition.y),
+            binding.initialNs3Position.z);
       mobility->SetPosition (syncedPosition);
-      if (i == 0)
+      g_carlaMaxPlanarShiftMeters =
+        std::max (g_carlaMaxPlanarShiftMeters,
+                  PlanarDistance (syncedPosition, binding.initialNs3Position));
+      if (binding.nodeIndex == 0)
         {
           g_carlaLastSyncedNode0Position = syncedPosition;
           g_carlaHasSyncedNode0Position = true;
@@ -942,6 +1038,71 @@ SyncCarlaMobilityToNs3 (void)
     {
       ++g_carlaMobilitySyncFailCount;
     }
+  g_carlaLastMobilitySyncTimeMs = Simulator::Now ().GetMilliSeconds ();
+}
+
+static void
+PrintCarlaPerceptionSummary (void)
+{
+  if (!g_enableCarlaPerception)
+    {
+      return;
+    }
+
+  const bool pass = g_carlaStepOkCount > 0 &&
+                    g_carlaStepFailCount == 0 &&
+                    g_carlaMobilitySyncOkCount > 0 &&
+                    g_carlaMobilitySyncFailCount == 0 &&
+                    g_carlaPerceptionReadOkCount > 0 &&
+                    g_carlaPerceptionReadFailCount == 0;
+
+  std::cout << "CarlaPerceptionSummary:"
+            << " enabled=1"
+            << " grpc=" << g_carlaGrpcHost << ":" << g_carlaGrpcPort
+            << " vehicles=" << g_stiToVehicleId.size ()
+            << " stepOk=" << g_carlaStepOkCount
+            << " stepFail=" << g_carlaStepFailCount
+            << " mobilitySyncOk=" << g_carlaMobilitySyncOkCount
+            << " mobilitySyncFail=" << g_carlaMobilitySyncFailCount
+            << " lastSyncMs=" << g_carlaLastMobilitySyncTimeMs
+            << " maxPlanarShiftM=" << std::fixed << std::setprecision (2)
+            << g_carlaMaxPlanarShiftMeters
+            << " readOk=" << g_carlaPerceptionReadOkCount
+            << " readFail=" << g_carlaPerceptionReadFailCount
+            << " lastRadarTsMs=" << g_carlaPerceptionLastRadarTimestampMs
+            << " lastDetections=" << g_carlaPerceptionLastDetectionCount;
+  if (g_carlaHasSyncedNode0Position)
+    {
+      std::cout << " node0Pos=(" << g_carlaLastSyncedNode0Position.x
+                << "," << g_carlaLastSyncedNode0Position.y
+                << "," << g_carlaLastSyncedNode0Position.z << ")";
+    }
+  std::cout << " result=" << (pass ? "PASS" : "WARN")
+            << std::defaultfloat
+            << std::endl;
+}
+
+static void
+FinishCarlaPerception (void)
+{
+  if (!g_enableCarlaPerception || !g_carlaStub)
+    {
+      return;
+    }
+
+  google::protobuf::Empty request;
+  google::protobuf::Empty response;
+  grpc::ClientContext clientContext;
+  clientContext.set_deadline (std::chrono::system_clock::now () +
+                              std::chrono::seconds (2));
+  grpc::Status status = g_carlaStub->Finish (&clientContext, request, &response);
+  std::cout << "CarlaFinish:"
+            << " result=" << (status.ok () ? "ok" : "fail");
+  if (!status.ok ())
+    {
+      std::cout << " error=" << status.error_message ();
+    }
+  std::cout << std::endl;
 }
 
 // void 
@@ -1122,26 +1283,337 @@ CollectFinalTrafficWindow ()
   CollectTrafficWindows (false);
 }
 
+void
+PrintPerceptionSummary ()
+{
+  if (!g_enablePerceptionDemand)
+    {
+      return;
+    }
+
+  uint32_t satmacCount = 0;
+  uint32_t validSlotCount = 0;
+  uint64_t requestCount = 0;
+  uint64_t acceptCount = 0;
+  uint64_t executeCount = 0;
+  uint64_t queueDepth = 0;
+  uint64_t dropQueueFullCount = 0;
+  uint64_t dropTimeoutCount = 0;
+  Time totalWait = Seconds (0);
+
+  for (Ptr<TdmaSatmac> satmac : g_perceptionSatmacs)
+    {
+      if (satmac == 0)
+        {
+          continue;
+        }
+
+      ++satmacCount;
+      if (satmac->IsPerceptionSlotValid ())
+        {
+          ++validSlotCount;
+        }
+      requestCount += satmac->GetPerceptionRequestCount ();
+      acceptCount += satmac->GetPerceptionAcceptCount ();
+      executeCount += satmac->GetPerceptionExecuteCount ();
+      queueDepth += satmac->GetPerceptionQueueDepth ();
+      dropQueueFullCount += satmac->GetPerceptionDropQueueFullCount ();
+      dropTimeoutCount += satmac->GetPerceptionDropTimeoutCount ();
+      totalWait += satmac->GetPerceptionTotalWaitTime ();
+    }
+
+  const int64_t averageWaitUs = executeCount > 0
+    ? totalWait.GetMicroSeconds () / static_cast<int64_t> (executeCount)
+    : -1;
+
+  std::cout << "PerceptionSummary:"
+            << " satmacNodes=" << satmacCount
+            << " validSlots=" << validSlotCount
+            << " requests=" << requestCount
+            << " accepted=" << acceptCount
+            << " executed=" << executeCount
+            << " pending=" << queueDepth
+            << " dropFull=" << dropQueueFullCount
+            << " dropTimeout=" << dropTimeoutCount
+            << " avgWaitUs=" << averageWaitUs
+            << std::endl;
+
+  uint32_t duplicatePerceptionSlots = 0;
+  uint32_t localCommPercConflicts = 0;
+  uint32_t localPerceptionMarked = 0;
+  uint32_t knownCompleteNodes = 0;
+  uint32_t knownMin = std::numeric_limits<uint32_t>::max ();
+  uint32_t knownMax = 0;
+  std::unordered_set<int> localPerceptionSlots;
+
+  for (Ptr<TdmaSatmac> satmac : g_perceptionSatmacs)
+    {
+      if (satmac == 0)
+        {
+          continue;
+        }
+
+      const uint32_t known = satmac->GetKnownPerceptionSlotCount ();
+      knownMin = std::min (knownMin, known);
+      knownMax = std::max (knownMax, known);
+      if (validSlotCount > 0 && known >= validSlotCount)
+        {
+          ++knownCompleteNodes;
+        }
+
+      if (!satmac->IsPerceptionSlotValid ())
+        {
+          continue;
+        }
+
+      const int commSlot = satmac->GetCommunicationSlotNum ();
+      const int perceptionSlot = satmac->GetPerceptionSlotNum ();
+      if (commSlot >= 0 && commSlot == perceptionSlot)
+        {
+          ++localCommPercConflicts;
+        }
+      if (!localPerceptionSlots.insert (perceptionSlot).second)
+        {
+          ++duplicatePerceptionSlots;
+        }
+      if (satmac->GetSlotResourceDemandType (perceptionSlot) ==
+          RESOURCE_DEMAND_PERCEPTION)
+        {
+          ++localPerceptionMarked;
+        }
+    }
+
+  if (satmacCount == 0)
+    {
+      knownMin = 0;
+    }
+
+  const bool slotGroupAvoidsMarkedPerception =
+    validSlotCount == 0 || localPerceptionMarked == validSlotCount;
+  const bool pass =
+    satmacCount > 0 &&
+    localCommPercConflicts == 0 &&
+    duplicatePerceptionSlots == 0 &&
+    slotGroupAvoidsMarkedPerception;
+
+  std::cout << "PerceptionResourceCheck:"
+            << " nodes=" << satmacCount
+            << " validSlots=" << validSlotCount
+            << " duplicatePerceptionSlots=" << duplicatePerceptionSlots
+            << " localCommPercConflicts=" << localCommPercConflicts
+            << " localPerceptionMarked=" << localPerceptionMarked
+            << " knownMin=" << knownMin
+            << " knownMax=" << knownMax
+            << " knownCompleteNodes=" << knownCompleteNodes
+            << " slotGroupAvoidsMarkedPerception="
+            << (slotGroupAvoidsMarkedPerception ? 1 : 0)
+            << " carlaReadOk="
+            << (g_enableCarlaPerception
+                  ? (g_carlaPerceptionReadOkCount > 0 &&
+                         g_carlaPerceptionReadFailCount == 0
+                       ? 1
+                       : 0)
+                  : -1)
+            << " result=" << (pass ? "PASS" : "FAIL")
+            << std::endl;
+
+  const uint32_t sampleCount =
+    std::min<uint32_t> (5, static_cast<uint32_t> (g_perceptionSatmacs.size ()));
+  std::cout << "PerceptionSlots(sample):";
+  for (uint32_t i = 0; i < sampleCount; ++i)
+    {
+      Ptr<TdmaSatmac> satmac = g_perceptionSatmacs[i];
+      if (satmac == 0)
+        {
+          continue;
+        }
+
+      std::cout << " node=" << i
+                << "(sti=" << satmac->GetGlobalSti ()
+                << ",comm=" << satmac->GetCommunicationSlotNum ()
+                << ",perc=" << satmac->GetPerceptionSlotNum ()
+                << ",valid=" << satmac->IsPerceptionSlotValid ()
+                << ")";
+    }
+  std::cout << std::endl;
+}
+
 void config();
 void CheckThroughput ();
+
+static bool
+IsTraceScenario ()
+{
+  return scenarioMode == "trace";
+}
+
+static bool
+IsSmallStaticScenario ()
+{
+  return scenarioMode == "small-static";
+}
+
+static bool
+IsCarlaScenario ()
+{
+  return scenarioMode == "carla";
+}
+
+static void
+PrintMobilitySample (const std::string& label)
+{
+  const uint32_t sampleCount = std::min<uint32_t> (numVeh, 5);
+  std::cout << label;
+  for (uint32_t i = 0; i < sampleCount; ++i)
+    {
+      Ptr<MobilityModel> mobilityModel = allNodesCon.Get (i)->GetObject<MobilityModel> ();
+      Vector position = mobilityModel ? mobilityModel->GetPosition () : Vector ();
+      std::cout << " node=" << i
+                << "(" << position.x
+                << "," << position.y
+                << "," << position.z << ")";
+    }
+  std::cout << std::endl;
+}
+
+static void
+InstallSmallStaticMobility ()
+{
+  NS_ABORT_MSG_IF (smallStaticLaneCount == 0,
+                   "smallStaticLaneCount must be greater than zero");
+
+  MobilityHelper mobility;
+  Ptr<ListPositionAllocator> positionAlloc = CreateObject<ListPositionAllocator> ();
+  for (uint32_t i = 0; i < numVeh; ++i)
+    {
+      const uint32_t lane = i % smallStaticLaneCount;
+      const uint32_t indexInLane = i / smallStaticLaneCount;
+      positionAlloc->Add (Vector (indexInLane * smallStaticNodeSpacingMeters,
+                                  lane * smallStaticLaneWidthMeters,
+                                  100.0));
+    }
+
+  mobility.SetPositionAllocator (positionAlloc);
+  mobility.SetMobilityModel ("ns3::ConstantPositionMobilityModel");
+  mobility.Install (allNodesCon);
+
+  std::cout << "Scenario: mode=small-static"
+            << " numVeh=" << numVeh
+            << " spacingM=" << smallStaticNodeSpacingMeters
+            << " lanes=" << smallStaticLaneCount
+            << " laneWidthM=" << smallStaticLaneWidthMeters
+            << std::endl;
+
+  PrintMobilitySample ("ScenarioNodes(sample):");
+}
+
+static void
+InstallCarlaPlaceholderMobility ()
+{
+  MobilityHelper mobility;
+  mobility.SetMobilityModel ("ns3::ConstantPositionMobilityModel");
+  mobility.Install (allNodesCon);
+
+  std::cout << "Scenario: mode=carla"
+            << " numVeh=" << numVeh
+            << " source=CARLA"
+            << " grpc=" << g_carlaGrpcHost << ":" << g_carlaGrpcPort
+            << std::endl;
+  std::cout << "ScenarioNodes(sample): pending-CARLA-binding" << std::endl;
+}
+
+static void
+InstallTraceMobility ()
+{
+  if (numVeh == 200)
+    {
+      tracefile = tracefile_200;
+    }
+  else if (numVeh == 400)
+    {
+      tracefile = tracefile_400;
+    }
+  else if (numVeh == 600)
+    {
+      tracefile = tracefile_600;
+    }
+  else
+    {
+      NS_FATAL_ERROR ("trace scenario supports exactly 200, 400, or 600 vehicles");
+    }
+
+  std::cout << "Scenario: mode=trace"
+            << " numVeh=" << numVeh
+            << " tracefile=" << tracefile
+            << std::endl;
+
+  Ns2MobilityHelper ns2 = Ns2MobilityHelper (tracefile);
+  ns2.Install ();
+}
 
 int
 main (int argc, char *argv[])
   {
 
-    // The formal entry used to expose every experiment-relevant knob on the
-    // command line.  Per project policy the simulation is now driven by the
-    // hard-coded defaults declared at the top of this file (simTime, numVeh,
-    // txPower, rxSensitivity, pdrRangeMeters, slot group, frame length, etc.).
-    // Run the entry with no arguments; all values come from the global
-    // variables below.  pdrRange is intentionally hard-coded to 150 m.
     CommandLine cmd;
+    cmd.AddValue ("scenarioMode",
+                  "Scenario mode: trace, small-static, or carla",
+                  scenarioMode);
+    cmd.AddValue ("numVeh",
+                  "Number of vehicles. trace mode supports 200/400/600; small-static/carla support small generated scenarios",
+                  numVeh);
+    cmd.AddValue ("simTime",
+                  "Simulation time in seconds",
+                  simTime);
+    cmd.AddValue ("smallStaticNodeSpacingMeters",
+                  "Distance between adjacent generated vehicles in small-static mode",
+                  smallStaticNodeSpacingMeters);
+    cmd.AddValue ("smallStaticLaneCount",
+                  "Number of generated lanes in small-static mode",
+                  smallStaticLaneCount);
+    cmd.AddValue ("smallStaticLaneWidthMeters",
+                  "Distance between generated lanes in small-static mode",
+                  smallStaticLaneWidthMeters);
+    cmd.AddValue ("enablePerceptionDemand",
+                  "Generate periodic perception demands through BsmApplication",
+                  g_enablePerceptionDemand);
+    cmd.AddValue ("perceptionIntervalMs",
+                  "Interval between generated perception demands in milliseconds",
+                  g_perceptionIntervalMs);
+    cmd.AddValue ("perceptionFirstDelayMs",
+                  "Delay before the first generated perception demand in milliseconds",
+                  g_perceptionFirstDelayMs);
+    cmd.AddValue ("enableCarlaPerception",
+                  "Read CARLA radar data when a SATMAC perception slot is executed. Supported with scenarioMode=small-static or scenarioMode=carla",
+                  g_enableCarlaPerception);
+    cmd.AddValue ("carlaGrpcHost",
+                  "CARLA perception gRPC server host",
+                  g_carlaGrpcHost);
+    cmd.AddValue ("carlaGrpcPort",
+                  "CARLA perception gRPC server port",
+                  g_carlaGrpcPort);
     cmd.Parse (argc, argv);
 
+    if (IsCarlaScenario ())
+      {
+        g_enableCarlaPerception = true;
+        g_enablePerceptionDemand = true;
+      }
+
     NS_ABORT_MSG_IF (testing != 0,
-                     "The formal mobility-trace run requires --test=0");
-    NS_ABORT_MSG_IF (numVeh != 200 && numVeh != 400 && numVeh != 600,
-                     "Supported formal node counts are exactly 200, 400, or 600");
+                     "The formal run expects testing=0; use --scenarioMode=small-static or --scenarioMode=carla for small scenarios");
+    NS_ABORT_MSG_IF (!IsTraceScenario () && !IsSmallStaticScenario () && !IsCarlaScenario (),
+                     "scenarioMode must be trace, small-static, or carla");
+    if (IsTraceScenario ())
+      {
+        NS_ABORT_MSG_IF (numVeh != 200 && numVeh != 400 && numVeh != 600,
+                         "trace scenario supports exactly 200, 400, or 600 vehicles");
+      }
+    else
+      {
+        NS_ABORT_MSG_IF (numVeh < 2,
+                         "small-static/carla scenario needs at least two vehicles");
+      }
     NS_ABORT_MSG_IF (simTime <= 1, "Simulation time must be greater than one second");
     NS_ABORT_MSG_IF (g_statusPeriodSeconds == 0,
                      "statusPeriod must be greater than zero");
@@ -1151,6 +1623,33 @@ main (int argc, char *argv[])
                         (g_aperiodicBaseIntervalMs == 0.0 &&
                          g_aperiodicExponentialMeanMs == 0.0)),
                      "Aperiodic intervals must be non-negative and not both zero");
+    NS_ABORT_MSG_IF (g_enablePerceptionDemand && g_perceptionIntervalMs <= 0.0,
+                     "perceptionIntervalMs must be positive when perception demand is enabled");
+    NS_ABORT_MSG_IF (g_enablePerceptionDemand &&
+                       (g_perceptionFirstDelayMs < 0.0 ||
+                        g_perceptionFirstDelayMs >= simTime * 1000.0),
+                     "perceptionFirstDelayMs must be non-negative and smaller than simTime");
+    NS_ABORT_MSG_IF (g_enableCarlaPerception &&
+                       !IsSmallStaticScenario () &&
+                       !IsCarlaScenario (),
+                     "CARLA perception is currently enabled only for scenarioMode=small-static or scenarioMode=carla");
+    NS_ABORT_MSG_IF (g_enableCarlaPerception && !g_enablePerceptionDemand,
+                     "CARLA perception reads are triggered by perception demands; enable --enablePerceptionDemand=1 together with --enableCarlaPerception=1");
+
+    if (g_enablePerceptionDemand)
+      {
+        std::cout << "PerceptionConfig:"
+                  << " enabled=1"
+                  << " intervalMs=" << g_perceptionIntervalMs
+                  << " firstDelayMs=" << g_perceptionFirstDelayMs
+                  << " carla=" << (g_enableCarlaPerception ? 1 : 0);
+        if (g_enableCarlaPerception)
+          {
+            std::cout << " grpc=" << g_carlaGrpcHost << ":" << g_carlaGrpcPort;
+          }
+        std::cout
+                  << std::endl;
+      }
 
     RunNumber::GetInstance().SetRunNum(run_num);  // 将 run_num 设置到 RunNumber 实例中
 	RunNumber::GetInstance().SetAdjEnaSg(adj_ena_sg);
@@ -1191,29 +1690,9 @@ main (int argc, char *argv[])
 		Simulator::Stop(MilliSeconds(simTime*1000+40));
 			Simulator::Run();
 				CollectFinalTrafficWindow ();
-				if (g_printAperiodicAccessStats)
-				  {
-				    const uint64_t generatedToTdma =
-				      BsmApplication::GetAperiodicAttemptOnTdmaCount ();
-				    const uint64_t generatedToCsma =
-				      BsmApplication::GetAperiodicAttemptOnCsmaCount ();
-				    const uint64_t transferredToCsma =
-				      MacLayerController::GetTdmaToCsmaAperiodicTransferCount ();
-				    const uint64_t generatedPackets = generatedToTdma + generatedToCsma;
-				    const double meanPacketSize = generatedPackets > 0
-				      ? static_cast<double> (
-				          m_waveBsmHelper.GetAperiodicStats ()->GetTxByteCount ()) /
-				          generatedPackets
-				      : 0.0;
-				    std::cout << std::defaultfloat << std::setprecision (6)
-				              << "AperiodicAccess: generatedToTDMA=" << generatedToTdma
-				              << " generatedDirectToCSMA=" << generatedToCsma
-				              << " transferredTDMAtoCSMA=" << transferredToCsma
-				              << " totalReachedCSMA="
-				              << generatedToCsma + transferredToCsma
-				              << " meanPayloadBytes=" << meanPacketSize
-				              << std::endl;
-				  }
+					PrintPerceptionSummary ();
+					PrintCarlaPerceptionSummary ();
+					FinishCarlaPerception ();
 				Simulator::Destroy();
 
 	NS_LOG_INFO("Simulation done.");
@@ -1429,49 +1908,18 @@ void config()
 //    Ns2MobilityHelper ns2 = Ns2MobilityHelper (m_traceFile);
 //    ns2.Install (); // configure movements for each node, while reading trace file
 
-    if (testing)
-    {
-    	//std::cout<<"@@@@@@TESTING MODE@@@@@@" << std::endl;
-
-    /*MobilityHelper mobility;
-    mobility.SetPositionAllocator("ns3::RandomBoxPositionAllocator",
-                                  "X", StringValue("ns3::UniformRandomVariable[Min=0.0|Max=2000.0]"),
-                                  "Y", StringValue("ns3::UniformRandomVariable[Min=0.0|Max=2000.0]"),
-                                  "Z", StringValue("ns3::UniformRandomVariable[Min=90.0|Max=120.0]"));
-
-    mobility.SetMobilityModel("ns3::ObstacleGaussMarkovMobilityModel",
-                              "MeanVelocity", StringValue("ns3::UniformRandomVariable[Min=20.0|Max=25.0]"),
-                              "MeanPitch", StringValue("ns3::UniformRandomVariable[Min=0.0|Max=6.14156]"),
-                              "Alpha", DoubleValue(0.7),
-                              "Bounds", BoxValue(Box(0.0, 2000.0, 0.0, 2000.0, 90.0, 120.0)));
-
-    mobility.Install(allNodesCon);*/
-
-	//测试固定两个节点
-	MobilityHelper mobility;
-
-	Ptr<ListPositionAllocator> positionAlloc = CreateObject<ListPositionAllocator> ();
-	positionAlloc->Add (Vector (0.0, 0.0, 100.0));   // node 0
-	positionAlloc->Add (Vector (50.0, 0.0, 100.0));  // node 1
-	positionAlloc->Add (Vector (40.0, 0.0, 110.0));  // node 2
-	//positionAlloc->Add (Vector (20.0, 0.0, 90.0));  // node 3
-
-	mobility.SetPositionAllocator (positionAlloc);
-	mobility.SetMobilityModel ("ns3::ConstantPositionMobilityModel");
-	mobility.Install (allNodesCon);
-
-    } else {
-
-	if (numVeh == 200)
-		tracefile = tracefile_200;
-	else if (numVeh == 400)
-		tracefile = tracefile_400;
-	else if (numVeh == 600)
-		tracefile = tracefile_600;
-
-        Ns2MobilityHelper ns2 = Ns2MobilityHelper(tracefile);
-        ns2.Install();
-    }
+    if (IsSmallStaticScenario ())
+      {
+        InstallSmallStaticMobility ();
+      }
+    else if (IsCarlaScenario ())
+      {
+        InstallCarlaPlaceholderMobility ();
+      }
+    else
+      {
+        InstallTraceMobility ();
+      }
 
     if (!bldgFile.empty()) {
         NS_FATAL_ERROR("Legacy obstacle Topology support is not migrated yet; run without --buildingfile for the SATMAC/WAVE reproduction path.");

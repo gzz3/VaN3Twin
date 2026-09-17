@@ -16,7 +16,8 @@
 #define BIT_LENGTH_PSF		0
 #define BIT_LENGTH_COUNT	2
 #define BIT_LENGTH_NBCOUNT	5
-#define BIT_LENGTH_SLOT_TAG		(BIT_LENGTH_BUSY+BIT_LENGTH_STI + BIT_LENGTH_PSF+BIT_LENGTH_COUNT)
+#define BIT_LENGTH_RESOURCE_DEMAND_TYPE 2
+#define BIT_LENGTH_SLOT_TAG		(BIT_LENGTH_BUSY+BIT_LENGTH_STI+BIT_LENGTH_RESOURCE_DEMAND_TYPE+BIT_LENGTH_PSF+BIT_LENGTH_COUNT)
 
 
 #define SLOT_FREE 				0
@@ -32,6 +33,12 @@
 #define SLOT_GROUP_1HOP 2
 #define SLOT_GROUP_2HOP 3
 
+enum ResourceDemandType {
+	RESOURCE_DEMAND_NONE = 0,
+	RESOURCE_DEMAND_COMMUNICATION = 1,
+	RESOURCE_DEMAND_PERCEPTION = 2
+};
+
 
 //this struct is used to sign the status of everyslot
 struct slot_tag{
@@ -45,6 +52,7 @@ struct slot_tag{
 	bool c3hop_flag;
 //	bool unsafe;
 	bool locker;
+	ResourceDemandType resource_demand_type;
 	slot_tag(){
 		busy=0;
 		sti=0;
@@ -56,6 +64,7 @@ struct slot_tag{
 		life_time = 0;
 		existed = 0;
 		locker = 0;
+		resource_demand_type = RESOURCE_DEMAND_NONE;
 	}
 };
 

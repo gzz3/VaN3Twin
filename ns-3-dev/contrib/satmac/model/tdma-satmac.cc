@@ -16,6 +16,7 @@
 #include <map>
 
 #include <string>
+#include <sstream>
 #include <fstream>
 #include "ns3/mobility-module.h"
 //#include "ns3/random-variable-stream.h"
@@ -30,6 +31,7 @@
 #include "AperiodicTag.h"
 #include "GeohashHelper.h"
 #include <random>
+#include <vector>
 #include "run_number.h"
 #include <sys/stat.h>  // 用于 mkdir
 #include "bsm-timetag.h"
@@ -315,6 +317,7 @@ TdmaSatmac::TdmaSatmac ()
   m_low->SetRxCallback (MakeCallback (&TdmaSatmac::Receive, this));
   m_channel_utilization_OutFile = "channel_utilization.txt";
 
+  //初始化感知
   m_perceptionQueueLimit = 8;
   m_perceptionMaxDelay = MilliSeconds (200);
   m_nextPerceptionSequence = 1;
@@ -324,6 +327,12 @@ TdmaSatmac::TdmaSatmac ()
   perception_drop_queue_full_count_ = 0;
   perception_drop_timeout_count_ = 0;
   perception_total_wait_time_ = Seconds (0);
+  perception_slot_num_ = -1;
+  perception_slot_valid_ = false;
+  received_perception_fi_slot_count_ = 0;
+  perception_resource_hold_frames_ = 5;
+  perception_idle_frame_count_ = 0;
+  perception_resource_release_count_ = 0;
   m_hasExplicitSlotGroupConfig = false;
   slotGroupWindowGeneration = 0;
   TdmaMac::DoInitialize ();
@@ -513,6 +522,11 @@ TdmaSatmac::Start (void)
   perception_drop_queue_full_count_ = 0;
   perception_drop_timeout_count_ = 0;
   perception_total_wait_time_ = Seconds (0);
+  perception_slot_num_ = -1;
+  perception_slot_valid_ = false;
+  received_perception_fi_slot_count_ = 0;
+  perception_idle_frame_count_ = 0;
+  perception_resource_release_count_ = 0;
   
   this->enable=0;
   this->packet_sended = 0;
@@ -605,6 +619,7 @@ TdmaSatmac::RequestPerception (void)
   m_perceptionQueue.push_back (PerceptionRequest (m_nextPerceptionSequence++,
                                                   Simulator::Now ()));
   ++perception_accept_count_;
+  perception_idle_frame_count_ = 0;
 
   NS_LOG_INFO ("Node " << global_sti
                << " perception request at "
@@ -653,6 +668,137 @@ Time
 TdmaSatmac::GetPerceptionTotalWaitTime (void) const
 {
   return perception_total_wait_time_;
+}
+
+uint32_t
+TdmaSatmac::GetPerceptionResourceHoldFrames (void) const
+{
+  return perception_resource_hold_frames_;
+}
+
+uint32_t
+TdmaSatmac::GetPerceptionIdleFrameCount (void) const
+{
+  return perception_idle_frame_count_;
+}
+
+uint32_t
+TdmaSatmac::GetPerceptionResourceReleaseCount (void) const
+{
+  return perception_resource_release_count_;
+}
+
+int
+TdmaSatmac::GetCommunicationSlotNum (void) const
+{
+  return slot_num_;
+}
+
+int
+TdmaSatmac::GetPerceptionSlotNum (void) const
+{
+  return perception_slot_num_;
+}
+
+bool
+TdmaSatmac::IsPerceptionSlotValid (void) const
+{
+  return perception_slot_valid_;
+}
+
+int
+TdmaSatmac::GetSlotResourceDemandType (int slot) const
+{
+  if (slot < 0 || slot >= m_frame_len ||
+      collected_fi_ == 0 ||
+      collected_fi_->slot_describe == 0)
+    {
+      return RESOURCE_DEMAND_NONE;
+    }
+
+  return collected_fi_->slot_describe[slot].resource_demand_type;
+}
+
+uint32_t
+TdmaSatmac::GetReceivedPerceptionFiSlotCount (void) const
+{
+  return received_perception_fi_slot_count_;
+}
+
+uint32_t
+TdmaSatmac::GetKnownPerceptionSlotCount (void) const
+{
+  if (collected_fi_ == 0 || collected_fi_->slot_describe == 0)
+    {
+      return 0;
+    }
+
+  uint32_t count = 0;
+  for (int i = 0; i < m_frame_len; ++i)
+    {
+      if (collected_fi_->slot_describe[i].resource_demand_type ==
+          RESOURCE_DEMAND_PERCEPTION)
+        {
+          ++count;
+        }
+    }
+  return count;
+}
+
+std::string
+TdmaSatmac::GetKnownPerceptionSlotSummary (void) const
+{
+  if (collected_fi_ == 0 || collected_fi_->slot_describe == 0)
+    {
+      return "none";
+    }
+
+  std::ostringstream oss;
+  bool first = true;
+  for (int i = 0; i < m_frame_len; ++i)
+    {
+      const slot_tag& tag = collected_fi_->slot_describe[i];
+      if (tag.resource_demand_type != RESOURCE_DEMAND_PERCEPTION)
+        {
+          continue;
+        }
+
+      if (!first)
+        {
+          oss << ",";
+        }
+      first = false;
+
+      oss << "slot" << i << ":";
+      if (perception_slot_valid_ && i == perception_slot_num_)
+        {
+          oss << "mine:sti" << global_sti;
+          continue;
+        }
+
+      switch (tag.busy)
+        {
+        case SLOT_FREE:
+          oss << "free";
+          break;
+        case SLOT_1HOP:
+          oss << "1hop";
+          break;
+        case SLOT_2HOP:
+          oss << "2hop";
+          break;
+        case SLOT_COLLISION:
+          oss << "collision";
+          break;
+        default:
+          oss << "busy" << static_cast<int> (tag.busy);
+          break;
+        }
+
+      oss << ":sti" << tag.sti;
+    }
+
+  return first ? "none" : oss.str ();
 }
 
 void
@@ -708,8 +854,267 @@ TdmaSatmac::ExecutePendingPerceptionRequest (void)
   m_perceptionQueue.pop_front ();
   perception_total_wait_time_ += (Simulator::Now () - request.requestTime);
   ++perception_execute_count_;
+  perception_idle_frame_count_ = 0;
   ReadPerceptionData ();
   return true;
+}
+
+void
+TdmaSatmac::ClearLocalPerceptionResourceMark (void)
+{
+  if (perception_slot_num_ < 0 ||
+      perception_slot_num_ >= m_frame_len ||
+      collected_fi_ == 0 ||
+      collected_fi_->slot_describe == 0)
+    {
+      return;
+    }
+
+  slot_tag& tag = collected_fi_->slot_describe[perception_slot_num_];
+  if (tag.resource_demand_type != RESOURCE_DEMAND_PERCEPTION)
+    {
+      return;
+    }
+
+  if (tag.sti == global_sti)
+    {
+      tag.busy = SLOT_FREE;
+      tag.sti = 0;
+      tag.count_2hop = 0;
+      tag.count_3hop = 0;
+      tag.psf = 0;
+      tag.c3hop_flag = 0;
+      tag.life_time = 0;
+      tag.existed = 0;
+      tag.locker = 0;
+    }
+
+  tag.resource_demand_type = RESOURCE_DEMAND_NONE;
+}
+
+void
+TdmaSatmac::MarkLocalCommunicationResourceSlot (void)
+{
+  if (slot_num_ < 0 ||
+      slot_num_ >= m_frame_len ||
+      collected_fi_ == 0 ||
+      collected_fi_->slot_describe == 0)
+    {
+      return;
+    }
+
+  slot_tag& tag = collected_fi_->slot_describe[slot_num_];
+  if (tag.sti == global_sti && tag.busy != SLOT_FREE)
+    {
+      tag.resource_demand_type = RESOURCE_DEMAND_COMMUNICATION;
+    }
+}
+
+void
+TdmaSatmac::MarkLocalPerceptionResourceSlot (void)
+{
+  if (!perception_slot_valid_ ||
+      perception_slot_num_ < 0 ||
+      perception_slot_num_ >= m_frame_len ||
+      perception_slot_num_ == slot_num_ ||
+      perception_slot_num_ == slot_adj_candidate_ ||
+      collected_fi_ == 0 ||
+      collected_fi_->slot_describe == 0)
+    {
+      return;
+    }
+
+  slot_tag& tag = collected_fi_->slot_describe[perception_slot_num_];
+  if (tag.busy != SLOT_FREE &&
+      tag.resource_demand_type != RESOURCE_DEMAND_PERCEPTION)
+    {
+      return;
+    }
+
+  tag.resource_demand_type = RESOURCE_DEMAND_PERCEPTION;
+}
+
+void
+TdmaSatmac::ApplyReceivedResourceDemandType (slot_tag& localTag,
+                                             const slot_tag& recvTag) const
+{
+  if (localTag.busy == SLOT_FREE)
+    {
+      localTag.resource_demand_type = RESOURCE_DEMAND_NONE;
+      return;
+    }
+
+  if (recvTag.resource_demand_type != RESOURCE_DEMAND_NONE)
+    {
+      localTag.resource_demand_type = recvTag.resource_demand_type;
+      return;
+    }
+
+  if (localTag.resource_demand_type == RESOURCE_DEMAND_NONE)
+    {
+      localTag.resource_demand_type = RESOURCE_DEMAND_COMMUNICATION;
+    }
+}
+
+bool
+TdmaSatmac::IsSlotAvailableForLocalPerception (int slot) const
+{
+  if (slot < 0 || slot >= m_frame_len)
+    {
+      return false;
+    }
+
+  if (slot == slot_num_ || slot == slot_adj_candidate_)
+    {
+      return false;
+    }
+
+  if (collected_fi_ == 0 || collected_fi_->slot_describe == 0)
+    {
+      return false;
+    }
+
+  const slot_tag& tag = collected_fi_->slot_describe[slot];
+  if (tag.resource_demand_type == RESOURCE_DEMAND_PERCEPTION)
+    {
+      return slot == perception_slot_num_ &&
+             (tag.busy == SLOT_FREE || tag.sti == global_sti) &&
+             !tag.locker;
+    }
+
+  if (tag.busy != SLOT_FREE || tag.locker)
+    {
+      return false;
+    }
+
+  return true;
+}
+
+bool
+TdmaSatmac::IsSlotFreeForSlotGroup (int slot) const
+{
+  if (slot < 0 || slot >= m_frame_len ||
+      collected_fi_ == 0 ||
+      collected_fi_->slot_describe == 0)
+    {
+      return false;
+    }
+
+  const slot_tag& tag = collected_fi_->slot_describe[slot];
+  return tag.busy == SLOT_FREE &&
+         tag.resource_demand_type != RESOURCE_DEMAND_PERCEPTION &&
+         !tag.locker;
+}
+
+int
+TdmaSatmac::DeterminePerceptionResourceSlot (void)
+{
+  if (m_frame_len <= 1 || slot_num_ < 0 || slot_num_ >= m_frame_len)
+    {
+      return -1;
+    }
+
+  const int start = (slot_num_ + m_frame_len / 2) % m_frame_len;
+  for (int offset = 0; offset < m_frame_len; ++offset)
+    {
+      const int candidate = (start + offset) % m_frame_len;
+      if (IsSlotAvailableForLocalPerception (candidate))
+        {
+          return candidate;
+        }
+    }
+
+  return -1;
+}
+
+//UpdateLocalPerceptionSlot：每个 slot 更新一次本节点的本地感知 slot。
+//如果当前感知 slot 仍然可用，就保持不变；否则从本地 FI 表中重新选择一个空闲 slot。
+void
+TdmaSatmac::UpdateLocalPerceptionSlot (void)
+{
+  if ((node_state_ != NODE_WORK_FI && node_state_ != NODE_WORK_ADJ) ||
+      m_frame_len <= 1 ||
+      slot_num_ < 0 ||
+      slot_num_ >= m_frame_len)
+    {
+      ClearLocalPerceptionResourceMark ();
+		//节点刚开始时默认没有感知 slot
+      perception_slot_num_ = -1;
+      perception_slot_valid_ = false;
+      perception_idle_frame_count_ = 0;
+      return;
+    }
+
+  MarkLocalCommunicationResourceSlot ();
+
+  const bool hasPendingPerceptionRequest = HasPendingPerceptionRequest ();
+  if (hasPendingPerceptionRequest)
+    {
+      perception_idle_frame_count_ = 0;
+    }
+
+  if (!hasPendingPerceptionRequest && !perception_slot_valid_)
+    {
+      ClearLocalPerceptionResourceMark ();
+      return;
+    }
+
+  if (!hasPendingPerceptionRequest && perception_slot_valid_)
+    {
+      if (slot_count_ == 0 &&
+          perception_idle_frame_count_ < perception_resource_hold_frames_)
+        {
+          ++perception_idle_frame_count_;
+        }
+
+      if (perception_idle_frame_count_ >= perception_resource_hold_frames_)
+        {
+          ClearLocalPerceptionResourceMark ();
+          perception_slot_num_ = -1;
+          perception_slot_valid_ = false;
+          perception_idle_frame_count_ = 0;
+          ++perception_resource_release_count_;
+          return;
+        }
+
+      MarkLocalPerceptionResourceSlot ();
+      return;
+    }
+
+  if (perception_slot_valid_ &&
+      IsSlotAvailableForLocalPerception (perception_slot_num_))
+    {
+      MarkLocalPerceptionResourceSlot ();
+      return;
+    }
+
+  ClearLocalPerceptionResourceMark ();
+
+  int selected = DeterminePerceptionResourceSlot ();
+  if (selected < 0)
+    {
+      perception_slot_num_ = -1;
+      perception_slot_valid_ = false;
+      return;
+    }
+
+  perception_slot_num_ = selected;
+  perception_slot_valid_ = true;
+  MarkLocalPerceptionResourceSlot ();
+}
+
+//判断当前 slot 是不是本节点的感知 slot
+bool
+TdmaSatmac::TryExecuteLocalPerceptionSlot (void)
+{
+  if (!perception_slot_valid_ ||
+      slot_count_ != perception_slot_num_ ||
+      slot_count_ == slot_num_)
+    {
+      return false;
+    }
+
+  return ExecutePendingPerceptionRequest ();
 }
 
 void
@@ -1198,6 +1603,7 @@ void TdmaSatmac::clear_others_slot_status() {
 			fi_local[count].count_3hop = 0;
 			fi_local[count].psf = 0;
 			fi_local[count].locker = 0;
+			fi_local[count].resource_demand_type = RESOURCE_DEMAND_NONE;
 		}
 	}
 }
@@ -1300,7 +1706,9 @@ int TdmaSatmac::determine_BCH(bool strict){
 	int free_count_ths = 0, free_count_ehs = 0;
 
 	for(i=0 ; i < m_frame_len; i++){
-		if((fi_local_[i].busy== SLOT_FREE || (!strict && fi_local_[i].sti==global_sti)) && !fi_local_[i].locker) {
+		if((fi_local_[i].busy== SLOT_FREE || (!strict && fi_local_[i].sti==global_sti)) &&
+		   !fi_local_[i].locker &&
+		   fi_local_[i].resource_demand_type != RESOURCE_DEMAND_PERCEPTION) {
 			if (vemac_mode_) {
 				if (i < m_frame_len/2)
 					s0_1c[s0_1c_num++] = i;
@@ -1485,6 +1893,11 @@ void TdmaSatmac::recvFI(Ptr<Packet> p){
 
 	for(i=0; i<(unsigned int)recv_fi_frame_fi; i++){
 		fihdr.decode_slot_tag(byte_pos, bit_pos, i, fi_recv);
+		if (fi_recv->slot_describe[i].resource_demand_type ==
+		    RESOURCE_DEMAND_PERCEPTION)
+		  {
+		    ++received_perception_fi_slot_count_;
+		  }
 	}
 
 //	NS_LOG_DEBUG("slot "<<slot_count_<<" node "<<global_sti<<" recv a FI from node "<<fi_recv->sti<<": ");
@@ -1550,6 +1963,7 @@ void TdmaSatmac::merge_fi(Frame_info* base, Frame_info* append, Frame_info* deci
 							} else {
 								fi_local_[count].busy = SLOT_2HOP;						
 							}
+							ApplyReceivedResourceDemandType (fi_local_[count], recv_tag);
 						} else if (recv_tag.psf == fi_local_[count].psf) {
 							fi_local_[count].busy = SLOT_COLLISION;
 						}
@@ -1567,6 +1981,7 @@ void TdmaSatmac::merge_fi(Frame_info* base, Frame_info* append, Frame_info* deci
 						fi_local_[count].count_2hop = 1;
 						fi_local_[count].count_3hop = 1;
 						fi_local_[count].busy = SLOT_2HOP;
+						ApplyReceivedResourceDemandType (fi_local_[count], recv_tag);
 						break;
 				}
 			} else if (fi_local_[count].sti == recv_tag.sti){ //FI记录的id和我一致
@@ -1629,6 +2044,7 @@ void TdmaSatmac::merge_fi(Frame_info* base, Frame_info* append, Frame_info* deci
 								fi_local_[count].count_2hop ++;
 								fi_local_[count].count_3hop += recv_tag.count_2hop;
 								fi_local_[count].busy = SLOT_1HOP;
+								ApplyReceivedResourceDemandType (fi_local_[count], recv_tag);
 							} else if (recv_tag.psf == fi_local_[count].psf) {
 								fi_local_[count].life_time = slot_lifetime_frame_;
 								fi_local_[count].busy = SLOT_COLLISION;
@@ -1649,6 +2065,7 @@ void TdmaSatmac::merge_fi(Frame_info* base, Frame_info* append, Frame_info* deci
 						fi_local_[count].count_2hop = 1;
 						fi_local_[count].count_3hop = 1;
 						fi_local_[count].busy = SLOT_2HOP;
+						ApplyReceivedResourceDemandType (fi_local_[count], recv_tag);
 						break;
 				}
 			} else if (fi_local_[count].sti == recv_tag.sti){ //FI记录的id和我一致
@@ -1657,6 +2074,7 @@ void TdmaSatmac::merge_fi(Frame_info* base, Frame_info* append, Frame_info* deci
 					case SLOT_1HOP:
 						if (recv_tag.sti == append->sti) { //FI发送者是该时隙的占有者
 								fi_local_[count].life_time = slot_lifetime_frame_;
+							ApplyReceivedResourceDemandType (fi_local_[count], recv_tag);
 							if (fi_local_[count].c3hop_flag == 0) {
 								fi_local_[count].count_2hop ++;
 								fi_local_[count].count_3hop += recv_tag.count_2hop;
@@ -1681,6 +2099,7 @@ void TdmaSatmac::merge_fi(Frame_info* base, Frame_info* append, Frame_info* deci
 					fi_local_[count].count_3hop = 0;
 					fi_local_[count].busy = SLOT_FREE;
 					fi_local_[count].locker = 1;
+					fi_local_[count].resource_demand_type = RESOURCE_DEMAND_NONE;
  				}
 			}
 		}else if (fi_local_[count].busy == SLOT_2HOP) {//两跳邻居占用
@@ -1690,6 +2109,7 @@ void TdmaSatmac::merge_fi(Frame_info* base, Frame_info* append, Frame_info* deci
 					case SLOT_1HOP:
 						fi_local_[count].count_2hop ++;
 						fi_local_[count].count_3hop += recv_tag.count_2hop;
+						ApplyReceivedResourceDemandType (fi_local_[count], recv_tag);
 						break;
 					case SLOT_2HOP:
 					case SLOT_FREE:
@@ -1700,6 +2120,7 @@ void TdmaSatmac::merge_fi(Frame_info* base, Frame_info* append, Frame_info* deci
 						fi_local_[count].count_2hop = 1;
 						fi_local_[count].count_3hop = 1;
 						fi_local_[count].busy = SLOT_2HOP;
+						ApplyReceivedResourceDemandType (fi_local_[count], recv_tag);
 						break;
 				}	
 			} else if (fi_local_[count].sti == recv_tag.sti){ //FI记录的id和我一致
@@ -1709,6 +2130,7 @@ void TdmaSatmac::merge_fi(Frame_info* base, Frame_info* append, Frame_info* deci
 						if (recv_tag.sti == append->sti) { //FI发送者是该时隙的占有者
 							fi_local_[count].busy = SLOT_1HOP;
 							fi_local_[count].life_time = slot_lifetime_frame_;
+							ApplyReceivedResourceDemandType (fi_local_[count], recv_tag);
 							if (fi_local_[count].c3hop_flag == 0) {
 								fi_local_[count].c3hop_flag = 1;
 								fi_local_[count].count_2hop ++;
@@ -1736,7 +2158,8 @@ void TdmaSatmac::merge_fi(Frame_info* base, Frame_info* append, Frame_info* deci
 					fi_local_[count].count_3hop = 0;
 					fi_local_[count].busy = SLOT_FREE;
 					fi_local_[count].locker = 1;
-				}
+					fi_local_[count].resource_demand_type = RESOURCE_DEMAND_NONE;
+ 				}
 			}
 		} else if (fi_local_[count].busy == SLOT_FREE && fi_local_[count].sti == 0){ //空闲时隙
 			if (fi_local_[count].sti != recv_tag.sti) {
@@ -1748,12 +2171,13 @@ void TdmaSatmac::merge_fi(Frame_info* base, Frame_info* append, Frame_info* deci
 						fi_local_[count].count_2hop = 1;
 						fi_local_[count].count_3hop = recv_tag.count_2hop;
 						fi_local_[count].c3hop_flag = 1;
-						if (recv_tag.sti == append->sti) { //FI发送者是该时隙的占有者
-							fi_local_[count].busy = SLOT_1HOP;
-						} else {
-							fi_local_[count].busy = SLOT_2HOP;						
-						}
-						break;
+							if (recv_tag.sti == append->sti) { //FI发送者是该时隙的占有者
+								fi_local_[count].busy = SLOT_1HOP;
+							} else {
+								fi_local_[count].busy = SLOT_2HOP;						
+							}
+							ApplyReceivedResourceDemandType (fi_local_[count], recv_tag);
+							break;
 					case SLOT_2HOP:
 						fi_local_[count].count_3hop += recv_tag.count_2hop;
 						break;
@@ -1765,6 +2189,7 @@ void TdmaSatmac::merge_fi(Frame_info* base, Frame_info* append, Frame_info* deci
 						fi_local_[count].count_2hop = 1;
 						fi_local_[count].count_3hop = 1;
 						fi_local_[count].busy = SLOT_2HOP;
+						ApplyReceivedResourceDemandType (fi_local_[count], recv_tag);
 						break;
 				}	
 			}
@@ -1849,6 +2274,7 @@ void TdmaSatmac::synthesize_fi_list(){
 					fi_local[count].c3hop_flag = 0;
 					fi_local[count].life_time = 0;
 					fi_local[count].locker = 0;
+					fi_local[count].resource_demand_type = RESOURCE_DEMAND_NONE;
 				} else if (fi_local[count].busy == SLOT_1HOP && fi_local[count].existed == 1) {
 					fi_local[count].busy = SLOT_2HOP;
 					fi_local[count].life_time = slot_lifetime_frame_-1;
@@ -1862,12 +2288,14 @@ void TdmaSatmac::synthesize_fi_list(){
 					fi_local[count].c3hop_flag = 0;
 					fi_local[count].life_time = 0;
 					fi_local[count].locker = 1; // lock the status for one frame.
+					fi_local[count].resource_demand_type = RESOURCE_DEMAND_NONE;
 				}
 
 			} else if (fi_local[count].busy != SLOT_COLLISION
 					&& fi_local[count].life_time == 0) {
 
 				fi_local[count].busy = SLOT_FREE;
+				fi_local[count].resource_demand_type = RESOURCE_DEMAND_NONE;
 			}
 
 			fi_local[count].existed = 0;
@@ -2047,8 +2475,45 @@ void TdmaSatmac::generate_send_FI_packet(){
 //	}
 #endif
 	slot_tag *fi_local_= this->collected_fi_->slot_describe;
+	std::vector<slot_tag> fi_transmit_tags (fi_local_, fi_local_ + m_frame_len);
+	if (perception_slot_valid_ &&
+	    perception_slot_num_ >= 0 &&
+	    perception_slot_num_ < m_frame_len &&
+	    perception_slot_num_ != slot_num_ &&
+	    perception_slot_num_ != slot_adj_candidate_)
+	  {
+	    slot_tag& perception_tag = fi_transmit_tags[perception_slot_num_];
+	    if (perception_tag.busy == SLOT_FREE ||
+	        perception_tag.resource_demand_type == RESOURCE_DEMAND_PERCEPTION)
+	      {
+	        perception_tag.busy = SLOT_1HOP;
+	        perception_tag.sti = global_sti;
+	        perception_tag.count_2hop = 1;
+	        perception_tag.count_3hop = 1;
+	        perception_tag.life_time = slot_lifetime_frame_;
+	        perception_tag.existed = 1;
+	        perception_tag.psf = 0;
+	        perception_tag.c3hop_flag = 0;
+	        perception_tag.locker = 0;
+	        perception_tag.resource_demand_type = RESOURCE_DEMAND_PERCEPTION;
+	      }
+	  }
 	Ptr<Packet> p = Create<Packet> ();
-	satmac::FiHeader fihdr(m_frame_len, global_sti, fi_local_);
+	satmac::FiHeader fihdr(m_frame_len, global_sti, fi_transmit_tags.data ());
+	for (int i = 0; i < m_frame_len; ++i)
+	  {
+	    if (fi_local_[i].sti == global_sti)
+	      {
+	        fi_local_[i].count_2hop = 1;
+	        fi_local_[i].count_3hop = 1;
+	      }
+	    else
+	      {
+	        fi_local_[i].c3hop_flag = 0;
+	        fi_local_[i].count_2hop = 0;
+	        fi_local_[i].count_3hop = 0;
+	      }
+	  }
 	p->AddHeader (fihdr);
 	WifiMacHeader wifihdr;
 	wifihdr.SetNoMoreFragments();
@@ -2179,13 +2644,13 @@ TdmaSatmac::StartTransmission (uint64_t transmissionTimeUs)
   Time totalTransmissionSlot = MicroSeconds (transmissionTimeUs);
   if (m_queue->IsEmpty ())
     {
-      if (HasPendingPerceptionRequest ())
-        {
-          ExecutePendingPerceptionRequest ();
-          return;
-        }
+      //if (HasPendingPerceptionRequest ())
+      //  {
+      //    ExecutePendingPerceptionRequest ();
+      //    return;
+      //  }
 
-      NS_LOG_DEBUG ("queue empty");
+      //NS_LOG_DEBUG ("queue empty");
       return;
     }
 
@@ -2298,7 +2763,7 @@ double TdmaSatmac::get_channel_utilization()
             // Iterate over each slot in the slot group
             for (int j = i * slot_group_length; j < (i + 1) * slot_group_length; j++)
             {
-                if (fi_local_[j].busy == SLOT_FREE)
+                if (IsSlotFreeForSlotGroup (j))
                 {
                     current_consecutive_free++;
                     if (current_consecutive_free > max_consecutive_free)
@@ -2396,6 +2861,8 @@ TdmaSatmac::slotHandler ()
   slot_state_ = BEGINING;
 
   this->fade_received_fi_list(1);
+  UpdateLocalPerceptionSlot ();
+  TryExecuteLocalPerceptionSlot ();
 /*
   if(this->enable == 0){
 	  double x,y,z;
@@ -2546,10 +3013,11 @@ TdmaSatmac::slotHandler ()
 				  || fi_collection[slot_count_].sti == 0) {
 			  fi_collection[slot_count_].busy = SLOT_1HOP;
 			  fi_collection[slot_count_].sti = global_sti;
-			  fi_collection[slot_count_].count_2hop = 1;
-			  fi_collection[slot_count_].count_3hop = 1;
-			  fi_collection[slot_count_].psf = 0;
-			  generate_send_FI_packet();
+				  fi_collection[slot_count_].count_2hop = 1;
+				  fi_collection[slot_count_].count_3hop = 1;
+				  fi_collection[slot_count_].psf = 0;
+				  fi_collection[slot_count_].resource_demand_type = RESOURCE_DEMAND_COMMUNICATION;
+				  generate_send_FI_packet();
 			  node_state_ = NODE_REQUEST;
 			  return;
 		  } else {
@@ -2557,10 +3025,11 @@ TdmaSatmac::slotHandler ()
 				  fi_collection[slot_count_].busy = SLOT_FREE;
 				  fi_collection[slot_count_].sti = 0;
 				  fi_collection[slot_count_].count_2hop = 0;
-				  fi_collection[slot_count_].count_3hop = 0;
-				  fi_collection[slot_count_].psf = 0;
-				  fi_collection[slot_count_].locker = 1;
-			  }
+					  fi_collection[slot_count_].count_3hop = 0;
+					  fi_collection[slot_count_].psf = 0;
+					  fi_collection[slot_count_].locker = 1;
+					  fi_collection[slot_count_].resource_demand_type = RESOURCE_DEMAND_NONE;
+				  }
 			  request_fail_times++;
 
 
@@ -2606,6 +3075,7 @@ TdmaSatmac::slotHandler ()
 				  fi_collection[slot_count_].count_3hop = 0;
 				  fi_collection[slot_count_].psf = 0;
 				  fi_collection[slot_count_].locker = 1;
+				  fi_collection[slot_count_].resource_demand_type = RESOURCE_DEMAND_NONE;
 			  }
 
 			  request_fail_times++;
@@ -2675,24 +3145,27 @@ TdmaSatmac::slotHandler ()
 						  fi_collection[slot_count_].busy = SLOT_FREE;
 						  fi_collection[slot_count_].sti = 0;
 						  fi_collection[slot_count_].count_2hop = 0;
-						  fi_collection[slot_count_].count_3hop = 0;
-						  fi_collection[slot_count_].psf = 0;
-						  fi_collection[slot_count_].locker = 0;
+							  fi_collection[slot_count_].count_3hop = 0;
+							  fi_collection[slot_count_].psf = 0;
+							  fi_collection[slot_count_].locker = 0;
+							  fi_collection[slot_count_].resource_demand_type = RESOURCE_DEMAND_NONE;
 
-						  fi_collection[slot_num_].busy = SLOT_1HOP;
-						  fi_collection[slot_num_].sti = global_sti;
-						  fi_collection[slot_num_].count_2hop = 1;
-						  fi_collection[slot_num_].count_3hop = 1;
-						  fi_collection[slot_num_].psf = 0;
-					  } else {
+							  fi_collection[slot_num_].busy = SLOT_1HOP;
+							  fi_collection[slot_num_].sti = global_sti;
+							  fi_collection[slot_num_].count_2hop = 1;
+							  fi_collection[slot_num_].count_3hop = 1;
+							  fi_collection[slot_num_].psf = 0;
+							  fi_collection[slot_num_].resource_demand_type = RESOURCE_DEMAND_COMMUNICATION;
+						  } else {
 						  node_state_ = NODE_WORK_ADJ;
 						  adj_count_total_++;
 						  fi_collection[slot_adj_candidate_].busy = SLOT_1HOP;
 						  fi_collection[slot_adj_candidate_].sti = global_sti;
-						  fi_collection[slot_adj_candidate_].count_2hop = 1;
-						  fi_collection[slot_adj_candidate_].count_3hop = 1;
-						  fi_collection[slot_adj_candidate_].psf = 0;
-					  }
+							  fi_collection[slot_adj_candidate_].count_2hop = 1;
+							  fi_collection[slot_adj_candidate_].count_3hop = 1;
+							  fi_collection[slot_adj_candidate_].psf = 0;
+							  fi_collection[slot_adj_candidate_].resource_demand_type = RESOURCE_DEMAND_COMMUNICATION;
+						  }
 				  }
 			  } else
 				  adjFrameLen();
@@ -2706,17 +3179,19 @@ TdmaSatmac::slotHandler ()
 					  fi_collection[slot_count_].busy = SLOT_FREE;
 					  fi_collection[slot_count_].sti = 0;
 					  fi_collection[slot_count_].count_2hop = 0;
-					  fi_collection[slot_count_].count_3hop = 0;
-					  fi_collection[slot_count_].psf = 0;
-					  fi_collection[slot_count_].locker = 1;
+						  fi_collection[slot_count_].count_3hop = 0;
+						  fi_collection[slot_count_].psf = 0;
+						  fi_collection[slot_count_].locker = 1;
+						  fi_collection[slot_count_].resource_demand_type = RESOURCE_DEMAND_NONE;
 
-					  fi_collection[slot_num_].busy = SLOT_1HOP;
-					  fi_collection[slot_num_].sti = global_sti;
-					  fi_collection[slot_num_].count_2hop = 1;
-					  fi_collection[slot_num_].count_3hop = 1;
-					  fi_collection[slot_num_].psf = 0;
+						  fi_collection[slot_num_].busy = SLOT_1HOP;
+						  fi_collection[slot_num_].sti = global_sti;
+						  fi_collection[slot_num_].count_2hop = 1;
+						  fi_collection[slot_num_].count_3hop = 1;
+						  fi_collection[slot_num_].psf = 0;
+						  fi_collection[slot_num_].resource_demand_type = RESOURCE_DEMAND_COMMUNICATION;
 
-					  bch_slot_lock_ = 5;
+						  bch_slot_lock_ = 5;
 				  }
 			  } else
 				  bch_slot_lock_ = 5;
@@ -2730,6 +3205,7 @@ TdmaSatmac::slotHandler ()
 				  fi_collection[slot_count_].count_3hop = 0;
 				  fi_collection[slot_count_].psf = 0;
 				  fi_collection[slot_count_].locker = 1;
+				  fi_collection[slot_count_].resource_demand_type = RESOURCE_DEMAND_NONE;
 			  }
 
 			  collision_count_++;
@@ -2769,18 +3245,20 @@ TdmaSatmac::slotHandler ()
 				  fi_collection[oldbch].busy = SLOT_FREE;
 				  fi_collection[oldbch].sti = 0;
 				  fi_collection[oldbch].count_2hop = 0;
-				  fi_collection[oldbch].count_3hop = 0;
-				  fi_collection[oldbch].psf = 0;
-				  fi_collection[oldbch].locker = 1;
-			  } else {
-				  node_state_ = NODE_WORK_FI;
-				  fi_collection[slot_adj_candidate_].busy = SLOT_FREE;
-				  fi_collection[slot_adj_candidate_].sti = 0;
-				  fi_collection[slot_adj_candidate_].count_2hop = 0;
-				  fi_collection[slot_adj_candidate_].count_3hop = 0;
-				  fi_collection[slot_adj_candidate_].psf = 0;
-				  fi_collection[slot_adj_candidate_].locker = 1;
-			  }
+					  fi_collection[oldbch].count_3hop = 0;
+					  fi_collection[oldbch].psf = 0;
+					  fi_collection[oldbch].locker = 1;
+					  fi_collection[oldbch].resource_demand_type = RESOURCE_DEMAND_NONE;
+				  } else {
+					  node_state_ = NODE_WORK_FI;
+					  fi_collection[slot_adj_candidate_].busy = SLOT_FREE;
+					  fi_collection[slot_adj_candidate_].sti = 0;
+					  fi_collection[slot_adj_candidate_].count_2hop = 0;
+					  fi_collection[slot_adj_candidate_].count_3hop = 0;
+					  fi_collection[slot_adj_candidate_].psf = 0;
+					  fi_collection[slot_adj_candidate_].locker = 1;
+					  fi_collection[slot_adj_candidate_].resource_demand_type = RESOURCE_DEMAND_NONE;
+				  }
 
 			  generate_send_FI_packet();
 		  } else { //BCH已经不可用
@@ -2797,10 +3275,11 @@ TdmaSatmac::slotHandler ()
 					  fi_collection[slot_adj_candidate_].busy = SLOT_FREE;
 					  fi_collection[slot_adj_candidate_].sti = 0;
 					  fi_collection[slot_adj_candidate_].count_2hop = 0;
-					  fi_collection[slot_adj_candidate_].count_3hop = 0;
-					  fi_collection[slot_adj_candidate_].psf = 0;
-					  fi_collection[slot_adj_candidate_].locker = 1;
-				  }
+						  fi_collection[slot_adj_candidate_].count_3hop = 0;
+						  fi_collection[slot_adj_candidate_].psf = 0;
+						  fi_collection[slot_adj_candidate_].locker = 1;
+						  fi_collection[slot_adj_candidate_].resource_demand_type = RESOURCE_DEMAND_NONE;
+					  }
 				  slot_num_ = determine_BCH(0);
 				  if(slot_num_ < 0 || slot_num_== slot_count_){
 					  node_state_ = NODE_LISTEN;
@@ -2880,7 +3359,6 @@ void TdmaSatmac::slotgroupHandler()
     if(slot_group_count == m_slot_group)
     {
         // 找出最大连续空闲时隙的起点和终点
-        slot_tag *fi_local_ = this->collected_fi_->slot_describe;
         int maxFreeSlots = 0;
         int currentFreeSlots = 0;
         int startSlot = -1;
@@ -2889,7 +3367,7 @@ void TdmaSatmac::slotgroupHandler()
         for (uint32_t i = slot_count_; i < slot_count_ + TOTAL_SLOTS_TO_CHECK; ++i)
         {
 
-            if (fi_local_[i].busy == SLOT_FREE)
+            if (IsSlotFreeForSlotGroup (i))
             {
                 currentFreeSlots++;
                 if (currentFreeSlots > maxFreeSlots && currentFreeSlots >= 2)
@@ -2961,7 +3439,6 @@ void TdmaSatmac::SlotGroupStart()
 
     // TODO: 切至CSMA之前，再次检查本地信息
     // 检查当前的slot_count_是否等于startSlot
-    slot_tag *fi_local_ = this->collected_fi_->slot_describe;
     int maxFreeSlots = 0;
     int currentFreeSlots = 0;
     int startSlot = -1;
@@ -2972,7 +3449,7 @@ void TdmaSatmac::SlotGroupStart()
     // 再次检查时隙的空闲状态，只检查当前时隙组内的时隙
     for (uint32_t i = slot_count_; i <= currentSlotGroupEnd; ++i)
     {
-        if (fi_local_[i].busy == SLOT_FREE)
+        if (IsSlotFreeForSlotGroup (i))
         {
             currentFreeSlots++;
             if (currentFreeSlots > maxFreeSlots && currentFreeSlots >= 2)
@@ -3116,7 +3593,6 @@ int TdmaSatmac::determine_SG()
 {
     int chosen_sg = -1;
     std::array<slot_group_info, SLOT_GROUP_LENGTH> sgi_local_ = m_sg_info;
-    slot_tag* fi_local_ = this->collected_fi_->slot_describe;
     std::list<SlotGroupData> sg_free_continuity;
 
 //    // 首先查找相同 geohash 的时隙组
@@ -3137,12 +3613,14 @@ int TdmaSatmac::determine_SG()
     // 统计每个时隙组中的空闲时隙数目和最大连续空闲时隙数
     for (int i = 0; i < m_frame_len; i++) {
         int sg_index = i / slot_group_length;
-        if (fi_local_[i].busy == SLOT_FREE) {
+        if (IsSlotFreeForSlotGroup (i)) {
             auto it = std::next(sg_free_continuity.begin(), sg_index);
             it->total_free_slots++;
             int current_continuity = 1;
 
-            while (i + 1 < m_frame_len && fi_local_[i + 1].busy == SLOT_FREE && (i + 1) / slot_group_length == sg_index) {
+            while (i + 1 < m_frame_len &&
+                   IsSlotFreeForSlotGroup (i + 1) &&
+                   (i + 1) / slot_group_length == sg_index) {
                 current_continuity++;
                 i++;
             }
@@ -3306,20 +3784,17 @@ void TdmaSatmac::CheckIsNeedSG()
 
 double TdmaSatmac::get_available_slot_group_ratio()
  {
-    // 获取时隙描述数组
-    slot_tag *fi_local_ = this->collected_fi_->slot_describe;
-
     int available_slot_groups = 0;
     int total_slot_groups = m_frame_len / slot_group_length; // 总时隙组数
 
     // 遍历每个时隙组
     for (int i = 0; i < total_slot_groups; i++) {
-        int free_count = 0;
         bool has_consecutive_free_slots = false;
 
         // 检查当前时隙组内是否有两个或更多连续空闲时隙
         for (int j = i * slot_group_length; j < (i + 1) * slot_group_length - 1; j++) {
-            if (fi_local_[j].busy == SLOT_FREE && fi_local_[j + 1].busy == SLOT_FREE) {
+            if (IsSlotFreeForSlotGroup (j) &&
+                IsSlotFreeForSlotGroup (j + 1)) {
                 has_consecutive_free_slots = true;
                 break;  // 一旦发现两个连续空闲时隙，跳出当前时隙组的检查
             }
@@ -3358,7 +3833,7 @@ int TdmaSatmac::adj_BCH_Sg()
          j < (current_slot_group + 1) * slot_group_length; 
          j++) 
     {
-        if (fi_local_[j].busy == SLOT_FREE) 
+        if (IsSlotFreeForSlotGroup (j)) 
         {
             consecutive_free++;
         }
@@ -3378,7 +3853,6 @@ int TdmaSatmac::adj_BCH_Sg()
     if (consecutive_free < 2) 
     {
         //std::cout << "当前时隙组不可用，不需要调整，直接返回-1" << std::endl;
-		slot_tag *fi_local_= this->collected_fi_->slot_describe;
 		// for(int i = 0;i < m_frame_len; i++)
 		// {
 		// 	std::cout<<"slot "<<i<<" node "<<fi_local_[i].sti-1<<std::endl;
@@ -3397,7 +3871,7 @@ int TdmaSatmac::adj_BCH_Sg()
 		// 遍历时隙组内所有时隙
 		for (j = i * slot_group_length; j < (i + 1) * slot_group_length; j++) 
 		{
-			if (fi_local_[j].busy == SLOT_FREE) 
+			if (IsSlotFreeForSlotGroup (j)) 
 			{
 				consecutive_free++;
 			} 
@@ -3421,7 +3895,7 @@ int TdmaSatmac::adj_BCH_Sg()
 
 			for (j = i * slot_group_length; j < (i + 1) * slot_group_length; j++) 
 			{
-				if (fi_local_[j].busy == SLOT_FREE) 
+				if (IsSlotFreeForSlotGroup (j)) 
 				{
 					// std::cout << "    不可用时隙组中的空闲时隙：" << j 
 					// 		<< "，C3H值：" << fi_local_[j].count_3hop << std::endl;

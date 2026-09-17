@@ -295,7 +295,7 @@ void BsmApplication::StartApplication () // Called at time specified by Start
                                           this);
         }
     }
-
+//感知需求
   if (m_enablePerceptionDemand)
     {
       Simulator::ScheduleWithContext (m_tdmaSocket->GetNode ()->GetId (),

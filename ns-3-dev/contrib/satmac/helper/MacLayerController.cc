@@ -177,10 +177,13 @@ MacLayerController::TransferPackets (Ptr<WifiNetDevice> fromDevice, Ptr<WifiNetD
           WifiMacHeader header;
           Ptr<const Packet> packet = tdmaQueue->Dequeue (&header);
           BsmTimeTag timeTag;
-          if (packet && packet->PeekPacketTag (timeTag))
+          const bool hasTimeTag = packet && packet->PeekPacketTag (timeTag);
+          const bool isAperiodic = packet && packet->PeekPacketTag (aperiodicTag);
+          uint32_t deltaUs = 0;
+          if (hasTimeTag)
             {
-              uint32_t deltaUs = Simulator::Now ().GetMicroSeconds () - timeTag.getSendingTimeUs ();
-              if (deltaUs < 100000 && packet->PeekPacketTag (aperiodicTag))
+              deltaUs = Simulator::Now ().GetMicroSeconds () - timeTag.getSendingTimeUs ();
+              if (deltaUs < 100000 && isAperiodic)
                 {
                   Time randomDelay = GetRandomTimeDelay ();
                   NS_LOG_DEBUG ("[TransferPackets] tdma->csma node=" << m_node->GetId ()
@@ -202,8 +205,7 @@ MacLayerController::TransferPackets (Ptr<WifiNetDevice> fromDevice, Ptr<WifiNetD
                   continue;
                 }
             }
-          if (packet && packet->PeekPacketTag (timeTag) &&
-              Simulator::Now ().GetMicroSeconds () - timeTag.getSendingTimeUs () < 100000)
+          if (hasTimeTag && deltaUs < 100000)
             {
               keepInTdma.push_back (std::make_pair (packet, header));
             }
