@@ -225,6 +225,7 @@ private:
   Time m_aperiodicBaseInterval;
   Time m_aperiodicExponentialMean;
   bool m_enablePerceptionDemand;
+  uint32_t m_perceptionRequiredSlots; //本节点每次任务的连续槽数
   Time m_perceptionInterval;
   Time m_perceptionFirstDelay;
 };

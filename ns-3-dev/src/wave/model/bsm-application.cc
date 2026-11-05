@@ -27,6 +27,7 @@
 #include "ns3/mobility-model.h"
 #include "ns3/mobility-helper.h"
 #include "ns3/boolean.h"
+#include "ns3/uinteger.h"
 #include "ns3/AperiodicTag.h"
 #include "ns3/MacLayerController.h"
 #include "ns3/bsm-timetag.h"
@@ -99,6 +100,11 @@ BsmApplication::GetTypeId (void)
                    BooleanValue (false),
                    MakeBooleanAccessor (&BsmApplication::m_enablePerceptionDemand),
                    MakeBooleanChecker ())
+    .AddAttribute ("PerceptionRequiredSlots",
+                   "Contiguous slots per sensing task: 1, 5 or 10.",
+                   UintegerValue (1),
+                   MakeUintegerAccessor (&BsmApplication::m_perceptionRequiredSlots),
+                   MakeUintegerChecker<uint32_t> (1, 10))
     .AddAttribute ("PerceptionInterval",
                    "Interval between sensing requests.",
                    TimeValue (MilliSeconds (100)),
@@ -141,6 +147,7 @@ BsmApplication::BsmApplication ()
     m_aperiodicBaseInterval (MilliSeconds (50)),
     m_aperiodicExponentialMean (MilliSeconds (50)),
     m_enablePerceptionDemand (false),
+    m_perceptionRequiredSlots (1),
     m_perceptionInterval (MilliSeconds (100)),
     m_perceptionFirstDelay (MilliSeconds (50))
 {
@@ -651,7 +658,10 @@ BsmApplication::GeneratePerceptionDemand ()
   Ptr<TdmaSatmac> satmac = mac ? DynamicCast<TdmaSatmac> (mac->GetTdmaObject ()) : nullptr;
   if (satmac)
     {
-      satmac->RequestPerception ();
+      NS_ABORT_MSG_IF (m_perceptionRequiredSlots != 1 &&
+                       m_perceptionRequiredSlots != 5 && m_perceptionRequiredSlots != 10,
+                       "PerceptionRequiredSlots must be 1, 5 or 10");
+      satmac->RequestPerception (m_perceptionRequiredSlots);
     }
 
   if (m_perceptionInterval.IsStrictlyPositive () &&

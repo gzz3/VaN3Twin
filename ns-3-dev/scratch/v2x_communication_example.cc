@@ -526,7 +526,7 @@ double smallStaticLaneWidthMeters = 3.5;
 
 
 int run_num = 0;
-bool slotgroup_ena = 1;//启用原有时隙组，使非周期包能够进入 CSMA 发送窗口
+bool slotgroup_ena = 0;//slotgroup_ena = 1为启用原有时隙组，使非周期包能够进入 CSMA 发送窗口；当前关闭原有时隙组CSMA接入
 bool adj_ena_sg = 0;//是否启用时隙调整for时隙组
 bool variable_packet_size_ena = 1;//非周期包使用200~1200B离散随机长度；周期BSM仍固定
 double adjRatio_low_sg = 0.4;
@@ -545,12 +545,15 @@ int framelenLow = 32;
 
 int m_wavePacketSize = 200;
 double m_waveInterval = 0.1;
-bool g_enableAperiodicTraffic = true;
+bool g_enableAperiodicTraffic = false; //关闭非周期性数据包生成
 double g_aperiodicBaseIntervalMs = 50.0;
 double g_aperiodicExponentialMeanMs = 50.0;
 bool g_enablePerceptionDemand = false;
 double g_perceptionIntervalMs = 100.0;
 double g_perceptionFirstDelayMs = 1100.0;
+// 当前所有节点固定产生5槽任务；可改为1或10后重新编译。
+constexpr uint32_t g_perceptionRequiredSlots = 5;
+constexpr bool g_enablePerceptionTwoHopReuse = false;//关闭允许两跳感知复用机制
 bool g_enableCarlaPerception = false;
 std::string g_carlaGrpcHost = "localhost";
 uint32_t g_carlaGrpcPort = 1337;
@@ -1230,50 +1233,61 @@ CollectTrafficWindows (bool printProgress)
         return count > 0 ? static_cast<int64_t> (sum / count) : int64_t {-1};
       };
       const uint64_t tdmaCollisionCount = g_tdmaCollisionPackets.size ();
-      const uint64_t csmaCollisionCount = g_csmaCollisionPackets.size ();
-      const uint64_t sameDeviceCollisionCount = tdmaCollisionCount + csmaCollisionCount;
-      const uint64_t crossDeviceCollisionCount = dropController.GetDropCount ();
-      const uint64_t applicationTxCount = g_periodicTotals.tx + g_aperiodicTotals.tx;
-      const double packetCollisionRate = applicationTxCount > 0
-        ? static_cast<double> (sameDeviceCollisionCount + crossDeviceCollisionCount) /
-            applicationTxCount
-        : 0.0;
+      // 保留原碰撞统计输出所需的计算；恢复输出时一并取消注释。
+      // const uint64_t csmaCollisionCount = g_csmaCollisionPackets.size ();
+      // const uint64_t sameDeviceCollisionCount = tdmaCollisionCount + csmaCollisionCount;
+      // const uint64_t crossDeviceCollisionCount = dropController.GetDropCount ();
+      // const uint64_t applicationTxCount = g_periodicTotals.tx + g_aperiodicTotals.tx;
+      // const double packetCollisionRate = applicationTxCount > 0
+      //   ? static_cast<double> (sameDeviceCollisionCount + crossDeviceCollisionCount) /
+      //       applicationTxCount
+      //   : 0.0;
       std::cout << std::defaultfloat << std::setprecision (6)
                 << "t=" << Simulator::Now ().GetSeconds ()
                 << " TDMA_Collision=" << tdmaCollisionCount
-                << " CSMA_Collision=" << csmaCollisionCount
-                << " Total_Collision=" << sameDeviceCollisionCount
-                << " tdma/csma Collision=" << crossDeviceCollisionCount
-                << " PCR=" << std::fixed << std::setprecision (3)
-                << packetCollisionRate
+                //<< " CSMA_Collision=" << csmaCollisionCount
+                //<< " Total_Collision=" << sameDeviceCollisionCount
+                //<< " tdma/csma Collision=" << crossDeviceCollisionCount
+                //<< " PCR=" << std::fixed << std::setprecision (3)
+                //<< packetCollisionRate
                 << " Periodic: Tx=" << g_periodicTotals.tx
                 << " Rx=" << g_periodicTotals.rxAll
                 << " PDR/CPDR "
+                << std::fixed << std::setprecision (3)
                 << pdr (periodic.rxInRange, periodic.expectedRx)
                 << " " << pdr (g_periodicTotals.rxInRange,
                                 g_periodicTotals.expectedRx)
                 << " DelayMean/DelayMeanCount="
                 << meanDelay (periodic.delaySumUs, periodic.delaySampleCount)
                 << "/" << meanDelay (g_periodicTotals.delaySumUs,
-                                      g_periodicTotals.delaySampleCount)
-                << " Aperiodic: Tx=" << g_aperiodicTotals.tx
-                << " Rx=" << g_aperiodicTotals.rxAll
-                << " PDR/CPDR "
-                << pdr (aperiodic.rxInRange, aperiodic.expectedRx)
-                << " " << pdr (g_aperiodicTotals.rxInRange,
-                                g_aperiodicTotals.expectedRx)
-                << " DelayMean/DelayMeanCount="
-                << meanDelay (aperiodic.delaySumUs, aperiodic.delaySampleCount)
-                << "/" << meanDelay (g_aperiodicTotals.delaySumUs,
-                                      g_aperiodicTotals.delaySampleCount)
-                << std::endl;
+                                      g_periodicTotals.delaySampleCount);
+      // 非周期业务关闭时，不输出这一段。
+      if (g_enableAperiodicTraffic)
+        {
+          std::cout << " Aperiodic: Tx=" << g_aperiodicTotals.tx
+                    << " Rx=" << g_aperiodicTotals.rxAll
+                    << " PDR/CPDR "
+                    << pdr (aperiodic.rxInRange, aperiodic.expectedRx)
+                    << " " << pdr (g_aperiodicTotals.rxInRange,
+                                    g_aperiodicTotals.expectedRx)
+                    << " DelayMean/DelayMeanCount="
+                    << meanDelay (aperiodic.delaySumUs,
+                                  aperiodic.delaySampleCount)
+                    << "/" << meanDelay (g_aperiodicTotals.delaySumUs,
+                                          g_aperiodicTotals.delaySampleCount);
+        }
+
+      std::cout << std::endl;
     }
 }
+
+void PrintPerceptionSummary ();
 
 void
 PrintStatus (uint32_t periodSeconds)
 {
   CollectTrafficWindows (true);
+  PrintPerceptionSummary ();
   Simulator::Schedule (Seconds (periodSeconds), &PrintStatus, periodSeconds);
 }
 
@@ -1283,6 +1297,7 @@ CollectFinalTrafficWindow ()
   CollectTrafficWindows (false);
 }
 
+// 每秒输出累计感知统计；平均等待不包含任务执行时间。
 void
 PrintPerceptionSummary ()
 {
@@ -1290,152 +1305,109 @@ PrintPerceptionSummary ()
     {
       return;
     }
-
-  uint32_t satmacCount = 0;
-  uint32_t validSlotCount = 0;
-  uint64_t requestCount = 0;
-  uint64_t acceptCount = 0;
-  uint64_t executeCount = 0;
-  uint64_t queueDepth = 0;
-  uint64_t dropQueueFullCount = 0;
-  uint64_t dropTimeoutCount = 0;
+  uint64_t requests = 0;
+  uint64_t completed = 0;
+  uint64_t dropTimeout = 0;
   Time totalWait = Seconds (0);
-
   for (Ptr<TdmaSatmac> satmac : g_perceptionSatmacs)
     {
-      if (satmac == 0)
+      if (satmac == nullptr)
         {
           continue;
         }
-
-      ++satmacCount;
-      if (satmac->IsPerceptionSlotValid ())
-        {
-          ++validSlotCount;
-        }
-      requestCount += satmac->GetPerceptionRequestCount ();
-      acceptCount += satmac->GetPerceptionAcceptCount ();
-      executeCount += satmac->GetPerceptionExecuteCount ();
-      queueDepth += satmac->GetPerceptionQueueDepth ();
-      dropQueueFullCount += satmac->GetPerceptionDropQueueFullCount ();
-      dropTimeoutCount += satmac->GetPerceptionDropTimeoutCount ();
+      requests += satmac->GetPerceptionRequestCount ();
+      completed += satmac->GetPerceptionExecuteCount ();
+      dropTimeout += satmac->GetPerceptionDropTimeoutCount ();
       totalWait += satmac->GetPerceptionTotalWaitTime ();
     }
-
-  const int64_t averageWaitUs = executeCount > 0
-    ? totalWait.GetMicroSeconds () / static_cast<int64_t> (executeCount)
-    : -1;
-
-  std::cout << "PerceptionSummary:"
-            << " satmacNodes=" << satmacCount
-            << " validSlots=" << validSlotCount
-            << " requests=" << requestCount
-            << " accepted=" << acceptCount
-            << " executed=" << executeCount
-            << " pending=" << queueDepth
-            << " dropFull=" << dropQueueFullCount
-            << " dropTimeout=" << dropTimeoutCount
-            << " avgWaitUs=" << averageWaitUs
+  const double avgWaitMs = completed > 0
+    ? totalWait.GetSeconds () * 1000.0 / static_cast<double> (completed)
+    : -1.0;
+  const auto oldFlags = std::cout.flags ();
+  const auto oldPrecision = std::cout.precision ();
+  std::cout << "Perception: requests=" << requests
+            << " completed=" << completed
+            << " dropTimeout=" << dropTimeout
+            << " avgWaitMs=" << std::fixed << std::setprecision (3) << avgWaitMs
             << std::endl;
+  std::cout.flags (oldFlags);
+  std::cout.precision (oldPrecision);
+}
 
-  uint32_t duplicatePerceptionSlots = 0;
-  uint32_t localCommPercConflicts = 0;
-  uint32_t localPerceptionMarked = 0;
-  uint32_t knownCompleteNodes = 0;
-  uint32_t knownMin = std::numeric_limits<uint32_t>::max ();
-  uint32_t knownMax = 0;
-  std::unordered_set<int> localPerceptionSlots;
-
+// 仿真结束后的完整累计统计，不输出validSlots和accepted。
+void
+PrintFinalPerceptionSummary ()
+{
+  if (!g_enablePerceptionDemand)
+    {
+      return;
+    }
+  uint32_t nodes = 0;
+  uint64_t requests = 0, executed = 0, interrupted = 0;
+  uint64_t inProgress = 0, pending = 0, dropFull = 0, dropTimeout = 0;
+  Time totalWait = Seconds (0);
   for (Ptr<TdmaSatmac> satmac : g_perceptionSatmacs)
     {
-      if (satmac == 0)
+      if (satmac == nullptr)
         {
           continue;
         }
-
-      const uint32_t known = satmac->GetKnownPerceptionSlotCount ();
-      knownMin = std::min (knownMin, known);
-      knownMax = std::max (knownMax, known);
-      if (validSlotCount > 0 && known >= validSlotCount)
-        {
-          ++knownCompleteNodes;
-        }
-
-      if (!satmac->IsPerceptionSlotValid ())
-        {
-          continue;
-        }
-
-      const int commSlot = satmac->GetCommunicationSlotNum ();
-      const int perceptionSlot = satmac->GetPerceptionSlotNum ();
-      if (commSlot >= 0 && commSlot == perceptionSlot)
-        {
-          ++localCommPercConflicts;
-        }
-      if (!localPerceptionSlots.insert (perceptionSlot).second)
-        {
-          ++duplicatePerceptionSlots;
-        }
-      if (satmac->GetSlotResourceDemandType (perceptionSlot) ==
-          RESOURCE_DEMAND_PERCEPTION)
-        {
-          ++localPerceptionMarked;
-        }
+      ++nodes;
+      requests += satmac->GetPerceptionRequestCount ();
+      executed += satmac->GetPerceptionExecuteCount ();
+      interrupted += satmac->GetPerceptionInterruptedCount ();
+      inProgress += satmac->IsPerceptionExecuting () ? 1 : 0;
+      pending += satmac->GetPerceptionQueueDepth ();
+      dropFull += satmac->GetPerceptionDropQueueFullCount ();
+      dropTimeout += satmac->GetPerceptionDropTimeoutCount ();
+      totalWait += satmac->GetPerceptionTotalWaitTime ();
     }
-
-  if (satmacCount == 0)
-    {
-      knownMin = 0;
-    }
-
-  const bool slotGroupAvoidsMarkedPerception =
-    validSlotCount == 0 || localPerceptionMarked == validSlotCount;
-  const bool pass =
-    satmacCount > 0 &&
-    localCommPercConflicts == 0 &&
-    duplicatePerceptionSlots == 0 &&
-    slotGroupAvoidsMarkedPerception;
-
-  std::cout << "PerceptionResourceCheck:"
-            << " nodes=" << satmacCount
-            << " validSlots=" << validSlotCount
-            << " duplicatePerceptionSlots=" << duplicatePerceptionSlots
-            << " localCommPercConflicts=" << localCommPercConflicts
-            << " localPerceptionMarked=" << localPerceptionMarked
-            << " knownMin=" << knownMin
-            << " knownMax=" << knownMax
-            << " knownCompleteNodes=" << knownCompleteNodes
-            << " slotGroupAvoidsMarkedPerception="
-            << (slotGroupAvoidsMarkedPerception ? 1 : 0)
-            << " carlaReadOk="
-            << (g_enableCarlaPerception
-                  ? (g_carlaPerceptionReadOkCount > 0 &&
-                         g_carlaPerceptionReadFailCount == 0
-                       ? 1
-                       : 0)
-                  : -1)
-            << " result=" << (pass ? "PASS" : "FAIL")
+  const int64_t avgWaitUs = executed > 0
+    ? totalWait.GetMicroSeconds () / static_cast<int64_t> (executed)
+    : -1;
+  std::cout << "PerceptionSummary: satmacNodes=" << nodes
+            << " requests=" << requests
+            << " executed=" << executed
+            << " interrupted=" << interrupted
+            << " inProgress=" << inProgress
+            << " pending=" << pending
+            << " dropFull=" << dropFull
+            << " dropTimeout=" << dropTimeout
+            << " avgWaitUs=" << avgWaitUs
             << std::endl;
+}
 
-  const uint32_t sampleCount =
-    std::min<uint32_t> (5, static_cast<uint32_t> (g_perceptionSatmacs.size ()));
-  std::cout << "PerceptionSlots(sample):";
-  for (uint32_t i = 0; i < sampleCount; ++i)
+// 结束时输出所有节点的最终资源范围，不在每秒输出中重复打印。
+void
+PrintPerceptionResources ()
+{
+  if (!g_enablePerceptionDemand)
+    {
+      return;
+    }
+  for (uint32_t i = 0; i < g_perceptionSatmacs.size (); ++i)
     {
       Ptr<TdmaSatmac> satmac = g_perceptionSatmacs[i];
-      if (satmac == 0)
+      if (satmac == nullptr)
         {
           continue;
         }
-
-      std::cout << " node=" << i
-                << "(sti=" << satmac->GetGlobalSti ()
-                << ",comm=" << satmac->GetCommunicationSlotNum ()
-                << ",perc=" << satmac->GetPerceptionSlotNum ()
-                << ",valid=" << satmac->IsPerceptionSlotValid ()
-                << ")";
+      const int start = satmac->GetPerceptionSlotNum ();
+      const uint32_t length = satmac->GetPerceptionResourceLength ();
+      std::cout << "Resource: node=" << i
+                << " comm=" << satmac->GetCommunicationSlotNum ();
+      if (satmac->IsPerceptionSlotValid () && start >= 0 && length > 0)
+        {
+          std::cout << " perception=" << start << "-"
+                    << start + static_cast<int> (length) - 1
+                    << " length=" << length;
+        }
+      else
+        {
+          std::cout << " perception=none length=0";
+        }
+      std::cout << std::endl;
     }
-  std::cout << std::endl;
 }
 
 void config();
@@ -1638,10 +1610,17 @@ main (int argc, char *argv[])
 
     if (g_enablePerceptionDemand)
       {
+        NS_ABORT_MSG_IF (g_perceptionRequiredSlots != 1 &&
+                         g_perceptionRequiredSlots != 5 && g_perceptionRequiredSlots != 10,
+                         "Perception requires 1, 5 or 10 contiguous slots");
         std::cout << "PerceptionConfig:"
                   << " enabled=1"
                   << " intervalMs=" << g_perceptionIntervalMs
                   << " firstDelayMs=" << g_perceptionFirstDelayMs
+                  << " requiredSlots=" << g_perceptionRequiredSlots
+                  << " deadlineMs=100"
+                  << " twoHopReuse="
+                  << (g_enablePerceptionTwoHopReuse ? 1 : 0)
                   << " carla=" << (g_enableCarlaPerception ? 1 : 0);
         if (g_enableCarlaPerception)
           {
@@ -1690,7 +1669,11 @@ main (int argc, char *argv[])
 		Simulator::Stop(MilliSeconds(simTime*1000+40));
 			Simulator::Run();
 				CollectFinalTrafficWindow ();
-					PrintPerceptionSummary ();
+                    if (g_enablePerceptionDemand)
+                      {
+                        PrintFinalPerceptionSummary ();
+                        PrintPerceptionResources ();
+                      }
 					PrintCarlaPerceptionSummary ();
 					FinishCarlaPerception ();
 				Simulator::Destroy();
@@ -1941,6 +1924,8 @@ void config()
 	                               TimeValue (MilliSeconds (g_aperiodicExponentialMeanMs)));
 	  m_waveBsmHelper.SetAttribute ("EnablePerceptionDemand",
     	                               BooleanValue (g_enablePerceptionDemand));
+          m_waveBsmHelper.SetAttribute ("PerceptionRequiredSlots",
+                                       UintegerValue (g_perceptionRequiredSlots));
     	  m_waveBsmHelper.SetAttribute ("PerceptionInterval",
     	                               TimeValue (MilliSeconds (g_perceptionIntervalMs)));
     	  m_waveBsmHelper.SetAttribute ("PerceptionFirstDelay",
@@ -1995,6 +1980,8 @@ void config()
 	              g_perceptionSatmacs[i] = satmac;
 	              if (satmac != 0)
 	                {
+	                  satmac->SetPerceptionTwoHopReuseEnabled (
+	                    g_enablePerceptionTwoHopReuse);
 	                  satmac->SetPerceptionReadCallback (MakeCallback (&HandlePerceptionRead));
 	                }
 	            }

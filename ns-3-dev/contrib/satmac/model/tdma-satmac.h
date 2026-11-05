@@ -10,6 +10,7 @@
 #include "ns3/random-variable-stream.h"
 #include "ns3/mobility-model.h"
 #include <deque>
+#include <vector>
 #include <string>
 #include "ns3/vector.h"
 
@@ -143,10 +144,13 @@ public:
                            bool adjustEnabled,
                            double adjustRatioLow,
                            double adjustRatioHigh);
-  bool RequestPerception (void);
+  bool RequestPerception (uint32_t requiredSlots = 1);
+  bool IsPerceptionExecuting (void) const;
   uint32_t GetPerceptionRequestCount (void) const;
   uint32_t GetPerceptionAcceptCount (void) const;
   uint32_t GetPerceptionExecuteCount (void) const;
+  uint32_t GetPerceptionInterruptedCount () const { return perception_interrupted_count_; }
+  uint32_t GetPerceptionResourceLength () const { return perception_slot_count_; }
   uint32_t GetPerceptionDropQueueFullCount (void) const;
   uint32_t GetPerceptionDropTimeoutCount (void) const;
   uint32_t GetPerceptionQueueDepth (void) const;
@@ -162,6 +166,10 @@ public:
   uint32_t GetKnownPerceptionSlotCount (void) const;
   std::string GetKnownPerceptionSlotSummary (void) const;
   void SetPerceptionReadCallback (Callback<void, int, Time> cb);
+  void SetPerceptionTwoHopReuseEnabled (bool enabled);
+  bool GetPerceptionTwoHopReuseEnabled (void) const;
+  uint32_t GetPerceptionTwoHopReuseSelectionCount (void) const;
+  uint32_t GetPerceptionInvalidOneHopSelectionCount (void) const;
 
   void Receive (Ptr<Packet> packet, const WifiMacHeader *hdr);
   /**
@@ -539,18 +547,21 @@ int send_fi_count_;
 
 struct PerceptionRequest
 {
-  uint32_t sequence;
-  Time requestTime;
+  uint32_t sequence; //感知任务编号
+  Time requestTime; //产生时间
+  uint32_t requiredSlots; // 所需连续槽数
 
   PerceptionRequest ()
     : sequence (0),
-      requestTime (Seconds (0))
+      requestTime (Seconds (0)),
+      requiredSlots (1)
   {
   }
 
-  PerceptionRequest (uint32_t seq, Time t)
+  PerceptionRequest (uint32_t seq, Time t, uint32_t slots = 1)
     : sequence (seq),
-      requestTime (t)
+      requestTime (t),
+      requiredSlots (slots)
   {
   }
 };
@@ -558,17 +569,28 @@ struct PerceptionRequest
 int m_start_delay_frames;
 std::deque<PerceptionRequest> m_perceptionQueue;
 uint32_t m_perceptionQueueLimit;
-Time m_perceptionMaxDelay;
+Time m_perceptionMaxDelay; //从任务产生到完成的期限
+PerceptionRequest m_activePerceptionRequest;
+EventId m_perceptionCompletionEvent;
+bool m_perceptionExecuting = false;
+Time m_activePerceptionWait;
 uint32_t m_nextPerceptionSequence;
 uint32_t perception_request_count_;
 uint32_t perception_accept_count_;
 uint32_t perception_execute_count_;
+uint32_t perception_interrupted_count_ = 0;
+int m_activePerceptionStartSlot = -1;
+int m_activePerceptionFrameLength = 0;
 uint32_t perception_drop_queue_full_count_;
 uint32_t perception_drop_timeout_count_;
 Time perception_total_wait_time_;
 Callback<void, int, Time> m_perceptionReadCallback;
 int perception_slot_num_; //当前节点本地选出来的感知 slot 编号
+uint32_t perception_slot_count_; //本节点实际保留的资源长度；未分配为0，当前运行只分配1槽
 bool perception_slot_valid_;  //这个感知 slot 当前是否有效
+bool perception_two_hop_reuse_enabled_; //是否允许复用两跳邻居的感知 slot
+uint32_t perception_two_hop_reuse_selection_count_; //临时验证：选择两跳感知资源的次数
+uint32_t perception_invalid_one_hop_selection_count_; //临时验证：错误选择一跳感知资源的次数
 uint32_t received_perception_fi_slot_count_;
 uint32_t perception_resource_hold_frames_;
 uint32_t perception_idle_frame_count_;
@@ -644,14 +666,39 @@ private:
   void CleanupExpiredPerceptionRequests (void);
   bool HasPendingPerceptionRequest (void);
   bool ExecutePendingPerceptionRequest (void);
+  bool IsActivePerceptionResourceValid () const;
+  void InterruptPerceptionRequest ();
+  void CompletePerceptionRequest (void);
   void ReadPerceptionData (void);
   void ClearLocalPerceptionResourceMark (void);
   void MarkLocalCommunicationResourceSlot (void);
   void MarkLocalPerceptionResourceSlot (void);
+  bool IsLocalPerceptionResourceSlot (int slot) const;
+  bool IsLocalPerceptionResourceValid (void) const;
+  void OverlayLocalPerceptionResource (std::vector<slot_tag>& tags) const;
   void ApplyReceivedResourceDemandType (slot_tag& localTag,
                                         const slot_tag& recvTag) const;
+  bool IsReusableTwoHopPerceptionSlot (int slot) const;
   bool IsSlotAvailableForLocalPerception (int slot) const;
+  // 感知专用五槽组，与CSMA时隙组配置独立；只查询，不缓存组状态。
+  static constexpr int PERCEPTION_GROUP_SIZE = 5;
+  enum class PerceptionGroupState
+  {
+    UNAVAILABLE, //无合法槽；组号越界或缺少时隙表时也保守返回此状态
+    PARTIAL,     //1～4个槽对本节点感知可用
+    FULL         //5个槽全部可用，允许包含本节点可继续保留的感知槽
+  };
+  int GetPerceptionGroupCount (void) const;
+  int GetPerceptionGroupStartSlot (int group) const; //非法组号返回-1
+  int GetPerceptionTailStartSlot (void) const;
+  PerceptionGroupState GetPerceptionGroupState (int group) const;
+  bool AreAdjacentPerceptionGroupsAvailable (int firstGroup) const;
+  // 只查询候选，不修改FI或分配状态；由UpdateLocalPerceptionSlot提交分配。
+  bool IsPerceptionBlockAvailable (int start, uint32_t requiredSlots) const;
+  int SelectFixedGroupPerceptionBlock (uint32_t requiredSlots) const;
   bool IsSlotFreeForSlotGroup (int slot) const;
+  int GetSlotGroupMaxConsecutiveFreeSlots (int slotGroup,
+                                           int unavailableSlot = -1) const;
   int DeterminePerceptionResourceSlot (void);
   void UpdateLocalPerceptionSlot (void);
   bool TryExecuteLocalPerceptionSlot (void);
