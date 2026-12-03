@@ -199,6 +199,7 @@ private:
   double m_gpsAccuracyNs; ///< GPS accuracy
   Ipv4InterfaceContainer * m_adhocTxInterfaces; ///< transmit interfaces
   std::vector<int> * m_nodesMoving; ///< nodes moving
+  Ptr<UniformRandomVariable> m_perceptionPhaseRv; ///< one initial perception phase per node
   Ptr<UniformRandomVariable> m_unirv; ///< random variable
   Ptr<ExponentialRandomVariable> m_aperiodicIntervalRv; ///< aperiodic interval RNG
   Ptr<UniformRandomVariable> m_aperiodicPacketSizeRv; ///< aperiodic packet-size RNG

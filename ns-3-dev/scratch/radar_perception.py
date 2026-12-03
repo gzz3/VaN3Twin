@@ -12,6 +12,8 @@ Phase 1 goal:
 import argparse
 import math
 import os
+import random
+from collections import defaultdict
 import sys
 import threading
 from concurrent import futures
@@ -105,7 +107,7 @@ class RadarPerceptionManager:
             transform.rotation,
         )
 
-    def build_multilane_spawn_transforms(self, num_vehicles, spacing_m=40.0):
+    def build_multilane_spawn_transforms(self, num_vehicles, spacing_m=80.0):
         """Build spawn transforms on a fixed multi-lane Town06 road candidate."""
         carla_map = self.world.get_map()
         sample_distance_m = 2.0
@@ -140,6 +142,7 @@ class RadarPerceptionManager:
         for lane_id in available_lane_ids:
             lane_waypoints[lane_id].sort(key=lambda waypoint: waypoint.s)
 
+        lane_count = len(available_lane_ids)
         capacity = 0
         for lane_id in available_lane_ids:
             samples = lane_waypoints[lane_id]
@@ -160,21 +163,18 @@ class RadarPerceptionManager:
         )
 
         transforms = []
-        lane_count = len(available_lane_ids)
         start_margin_m = 8.0
+        lane_stagger_m = 20.0  # 相邻车道首辆车的纵向错位
         for index in range(num_vehicles):
             lane_index = index % lane_count
-            lane_id = available_lane_ids[lane_index]
             index_in_lane = index // lane_count
+            lane_id = available_lane_ids[lane_index]
             samples = lane_waypoints[lane_id]
 
-            # A small per-lane longitudinal stagger avoids placing every lane's
-            # vehicle at exactly the same road station.  This keeps the scenario
-            # controlled but less artificial than a perfect grid.
             target_s = (
                 samples[0].s
                 + start_margin_m
-                + lane_index * spacing_m / lane_count
+                + lane_index * lane_stagger_m
                 + index_in_lane * spacing_m
             )
             selected = None
@@ -182,6 +182,11 @@ class RadarPerceptionManager:
                 if waypoint.s >= target_s:
                     selected = waypoint
                     break
+            if selected is None:
+                # 沿该车道的后继路段补足剩余距离；有岔路时不猜测分支。
+                successors = samples[-1].next(target_s - samples[-1].s)
+                if len(successors) == 1:
+                    selected = successors[0]
             if selected is None:
                 print(
                     "[CARLA-SPAWN-WARN] mode=waypoint-multilane result=partial reason=lane-too-short laneId={} generated={} requested={}".format(
@@ -196,7 +201,7 @@ class RadarPerceptionManager:
 
         return transforms
 
-    def build_waypoint_spawn_transforms(self, num_vehicles, spacing_m=40.0):
+    def build_waypoint_spawn_transforms(self, num_vehicles, spacing_m=80.0):
         """Build spawn transforms by walking along a CARLA driving lane."""
         carla_map = self.world.get_map()
         spawn_points = carla_map.get_spawn_points()
@@ -206,6 +211,14 @@ class RadarPerceptionManager:
         multilane_transforms = self.build_multilane_spawn_transforms(num_vehicles, spacing_m)
         if len(multilane_transforms) >= num_vehicles:
             return multilane_transforms[:num_vehicles]
+
+        if carla_map.name.split("/")[-1] == "Town06":
+            raise RuntimeError(
+                "Town06 multi-lane layout could place only {} of {} vehicles; "
+                "check lane length and successor branches.".format(
+                    len(multilane_transforms), num_vehicles
+                )
+            )
 
         if multilane_transforms:
             print(
@@ -292,47 +305,93 @@ class RadarPerceptionManager:
             self.radars[vid] = RadarSensor(self.world, vehicle, self.radar_config)
             print(f"Attached radar to vehicle {vid}")
 
-    def spawn_vehicles(self, num_vehicles, autopilot=False, traffic_manager=None):
-        blueprint_library = self.world.get_blueprint_library()
-        vehicle_blueprints = blueprint_library.filter("vehicle.*")
-        spawn_points = self.world.get_map().get_spawn_points()
+    def uniform_spawn_groups(self, num_vehicles, seed):
+        """Yield shuffled alternatives per planned position, then spare positions."""
+        rng = random.Random(seed)
+        lanes = defaultdict(list)
+        for wp in self.world.get_map().generate_waypoints(2.0):
+            if wp.lane_type == carla.LaneType.Driving and not wp.is_junction:
+                lanes[(wp.road_id, wp.section_id, wp.lane_id)].append(wp)
 
-        if not vehicle_blueprints or not spawn_points:
-            print("No vehicle blueprints or spawn points available")
-            return
+        segments = []
+        for key in sorted(lanes):
+            segment = []
+            for wp in sorted(lanes[key], key=lambda w: w.s):
+                if segment and wp.s - segment[-1].s > 3.0:
+                    segments.append(segment)
+                    segment = []
+                segment.append(wp)
+            if segment:
+                segments.append(segment)
 
-        # Legacy behavior: spawn vehicles on CARLA-provided spawn points
-        # and let autopilot control their motion.
-        #
-        # for index in range(min(num_vehicles, len(spawn_points))):
-        #     blueprint = vehicle_blueprints[index % len(vehicle_blueprints)]
-        #     vehicle = self.world.try_spawn_actor(blueprint, spawn_points[index])
-        #     if vehicle is None:
-        #         print(f"Failed to spawn vehicle at spawn point {index}")
-        #         continue
-        #
-        #     vehicle.set_autopilot(True)
-        #     vid = vehicle.id
-        #     self.vehicles[vid] = vehicle
-        #     self.radars[vid] = RadarSensor(self.world, vehicle, self.radar_config)
-        #     print(f"Spawned vehicle {vid} and attached radar")
+        # One position per 10 m, with alternative waypoints in the same cell.
+        cells = []
+        weights = []
+        for segment in segments:
+            row = defaultdict(list)
+            for wp in segment:
+                row[int((wp.s - segment[0].s) / 10.0)].append(wp)
+            cells.append(list(row.values()))
+            weights.append(segment[-1].s - segment[0].s + 2.0)
+        capacity = sum(map(len, cells))
+        if capacity < num_vehicles:
+            raise RuntimeError(f"Requested {num_vehicles} vehicles, only {capacity} candidate cells")
+        total = sum(weights)
+        ideal = [num_vehicles * weight / total for weight in weights]
+        counts = [min(int(q), len(row)) for q, row in zip(ideal, cells)]
+        tie = [rng.random() for _ in cells]
+        for _ in range(num_vehicles - sum(counts)):
+            k = max((i for i, row in enumerate(cells) if counts[i] < len(row)),
+                    key=lambda i: (ideal[i] - counts[i], tie[i]))
+            counts[k] += 1
 
-        spawn_transforms = self.build_waypoint_spawn_transforms(num_vehicles)
-        if len(spawn_transforms) < num_vehicles:
-            print(
-                "[CARLA-SPAWN-ERROR] requested={} availableTransforms={}".format(
-                    num_vehicles,
-                    len(spawn_transforms),
-                )
-            )
+        planned, spare = [], []
+        for row, count in zip(cells, counts):
+            chosen = {rng.randrange(j * len(row) // count, (j + 1) * len(row) // count)
+                      for j in range(count)}
+            for j, cell in enumerate(row):
+                rng.shuffle(cell)
+                (planned if j in chosen else spare).append(cell)
+        rng.shuffle(planned)
+        rng.shuffle(spare)
+        return planned + spare
 
-        for index, spawn_transform in enumerate(spawn_transforms):
+    def spawn_vehicles(self, num_vehicles, autopilot=False, traffic_manager=None,
+                       spawn_mode="multilane", spawn_seed=42):
+        vehicle_blueprints = self.world.get_blueprint_library().filter("vehicle.*")
+        if not vehicle_blueprints:
+            raise RuntimeError("No vehicle blueprints available")
+        uniform = spawn_mode == "uniform-road"
+        if uniform:
+            groups = self.uniform_spawn_groups(num_vehicles, spawn_seed)
+        else:
+            groups = [[t] for t in self.build_waypoint_spawn_transforms(num_vehicles)]
+        print(f"[CARLA-LAYOUT] mode={spawn_mode} seed={spawn_seed} requested={num_vehicles}")
+        occupied = defaultdict(list)
+        for group in groups:
+            index = len(self.vehicles)
+            if index == num_vehicles:
+                break
             blueprint = vehicle_blueprints[index % len(vehicle_blueprints)]
-            vehicle = self.world.try_spawn_actor(blueprint, spawn_transform)
-            if vehicle is None:
-                print(f"Failed to spawn waypoint vehicle {index}")
+            for item in group:
+                if uniform:
+                    key = (item.road_id, item.lane_id)
+                    if any(abs(item.s - s) < 10.0 for s in occupied[key]):
+                        continue
+                    spawn_transform = self._copy_spawn_transform_from_waypoint(item)
+                else:
+                    spawn_transform = item
+                vehicle = self.world.try_spawn_actor(blueprint, spawn_transform)
+                if vehicle is not None:
+                    if uniform:
+                        occupied[key].append(item.s)
+                    break
+            else:
                 continue
 
+            vid = vehicle.id
+            self.vehicles[vid] = vehicle
+            self.spawned_vehicle_ids.add(vid)
             if autopilot:
                 try:
                     vehicle.set_autopilot(True, traffic_manager.get_port())
@@ -347,9 +406,6 @@ class RadarPerceptionManager:
             else:
                 vehicle.set_autopilot(False)
 
-            vid = vehicle.id
-            self.vehicles[vid] = vehicle
-            self.spawned_vehicle_ids.add(vid)
             if self.first_vehicle_transform is None:
                 self.first_vehicle_transform = spawn_transform
             self.radars[vid] = RadarSensor(self.world, vehicle, self.radar_config)
@@ -629,7 +685,11 @@ def main():
         action="store_true",
         help="Disable CARLA spectator camera following",
     )
+    parser.add_argument("--spawn-mode", choices=("multilane", "uniform-road"), default="multilane")
+    parser.add_argument("--spawn-seed", type=int, default=42)
     args = parser.parse_args()
+    if args.num_vehicles <= 0:
+        parser.error("--num-vehicles must be positive")
 
     print(f"Connecting to CARLA at {args.host}:{args.port}...")
     client = carla.Client(args.host, args.port)
@@ -671,12 +731,23 @@ def main():
     #     manager.spawn_vehicles(args.num_vehicles)
 
     print(
-        "Spawning {} waypoint-spaced vehicle(s) with about 40 m spacing... mode={}".format(
+        "Spawning {} waypoint-spaced vehicle(s)... mode={}".format(
             args.num_vehicles,
             "dynamic-autopilot" if args.autopilot else "static",
         )
     )
-    manager.spawn_vehicles(args.num_vehicles, args.autopilot, traffic_manager)
+    try:
+        manager.spawn_vehicles(args.num_vehicles, args.autopilot, traffic_manager,
+                               args.spawn_mode, args.spawn_seed)
+        if len(manager.radars) != args.num_vehicles:
+            raise RuntimeError(f"Requested {args.num_vehicles} vehicle/radar pairs, created {len(manager.radars)}")
+    except (Exception, KeyboardInterrupt):
+        manager.destroy_all()
+        if traffic_manager is not None:
+            traffic_manager.set_synchronous_mode(False)
+        settings.synchronous_mode = False
+        world.apply_settings(settings)
+        raise
 
     # Warm up the CARLA world once after spawning actors.  Without this first
     # synchronous tick, a client that immediately queries newly spawned vehicles

@@ -448,6 +448,8 @@ main (int argc, char* argv[])
 #include "ns3/wave-helper.h"
 
 #include "ns3/bsm-timetag.h"
+#include "ns3/bsm-application.h"
+#include "ns3/AperiodicTag.h"
 #include "ns3/wave-bsm-helper.h"
 #include "ns3/flow-monitor-helper.h"
 #include "ns3/wifi-phy-state-helper.h"
@@ -536,7 +538,7 @@ double frameadj_cut_ratio_ths_ = 0.4;
 double frameadj_cut_ratio_ehs_ = 0.6;
 double frameadj_exp_ratio_ = 0.9;
 int adjEna = 1;
-int adjFrameEna =1;
+int adjFrameEna =1;  //动态帧长调整开关
 int framelen = 64;
 int framelenUp = 128;
 int framelenLow = 32;
@@ -553,6 +555,8 @@ double g_perceptionIntervalMs = 100.0;
 double g_perceptionFirstDelayMs = 1100.0;
 // 当前所有节点固定产生5槽任务；可改为1或10后重新编译。
 constexpr uint32_t g_perceptionRequiredSlots = 5;
+std::string g_perceptionTypeRatios; //感知需求比例
+std::vector<uint32_t> g_perceptionSlotsByNode;
 constexpr bool g_enablePerceptionTwoHopReuse = false;//关闭允许两跳感知复用机制
 bool g_enableCarlaPerception = false;
 std::string g_carlaGrpcHost = "localhost";
@@ -627,6 +631,9 @@ struct CarlaMobilityBinding
 };
 
 static std::vector<Ptr<TdmaSatmac>> g_perceptionSatmacs;
+// 上一次打印时的累计值，用差值统计当前输出间隔。
+static uint64_t g_previousPerceptionRequests = 0;
+static uint64_t g_previousPerceptionCompleted = 0;
 static std::unique_ptr<carla::CarlaAdapter::Stub> g_carlaStub;
 static std::vector<int> g_nodeIndexToVehicleId;
 static std::unordered_map<int, int> g_stiToVehicleId;
@@ -644,7 +651,27 @@ static bool g_carlaHasSyncedNode0Position = false;
 static int64_t g_carlaLastMobilitySyncTimeMs = -1;
 static double g_carlaMaxPlanarShiftMeters = 0.0;
 
-static bool
+static // 统计周期业务首个分片的首次PHY发送，重传不重复采样
+void
+RecordPeriodicPhyAccess (Ptr<TdmaSatmac> satmac, Ptr<const Packet> packet, double txPowerW)
+{
+  (void) txPowerW;
+  BsmTimeTag generated;
+  AperiodicTag aperiodic;
+  if (!packet->PeekPacketTag (generated) || packet->PeekPacketTag (aperiodic))
+    return;
+  WifiMacHeader header;
+  Ptr<Packet> copy = packet->Copy ();
+  if (copy->RemoveHeader (header) == 0 || !header.IsData () ||
+      header.IsRetry () || header.GetFragmentNumber () != 0)
+    return;
+  // 标签为32位微秒；无符号差值处理回绕，要求单包等待短于一个回绕周期（约71.6分钟）。
+  const uint32_t nowUs = static_cast<uint32_t> (Simulator::Now ().GetMicroSeconds ());
+  const uint32_t delayUs = nowUs - generated.getSendingTimeUs ();
+  satmac->RecordPeriodicAccessDelay (MicroSeconds (delayUs));
+}
+
+bool
 IsLahmacCollisionReason (WifiPhyRxfailureReason reason)
 {
   // These reasons correspond to the receiver states for which lahmac fired
@@ -1320,6 +1347,15 @@ PrintPerceptionSummary ()
       dropTimeout += satmac->GetPerceptionDropTimeoutCount ();
       totalWait += satmac->GetPerceptionTotalWaitTime ();
     }
+  const uint64_t windowRequests = requests - g_previousPerceptionRequests;
+  const uint64_t windowCompleted = completed - g_previousPerceptionCompleted;
+  // 与通信PDR一样采用本统计间隔的计数；跨边界完成的任务可能影响单窗口比值。
+  const double successRate = windowRequests > 0
+    ? static_cast<double> (windowCompleted) / windowRequests : 0.0;
+  const double cumulativeSuccessRate = requests > 0
+    ? static_cast<double> (completed) / requests : 0.0;
+  g_previousPerceptionRequests = requests;
+  g_previousPerceptionCompleted = completed;
   const double avgWaitMs = completed > 0
     ? totalWait.GetSeconds () * 1000.0 / static_cast<double> (completed)
     : -1.0;
@@ -1327,6 +1363,8 @@ PrintPerceptionSummary ()
   const auto oldPrecision = std::cout.precision ();
   std::cout << "Perception: requests=" << requests
             << " completed=" << completed
+            << " SuccessRate/CSuccessRate " << std::fixed << std::setprecision (3)
+            << successRate << " " << cumulativeSuccessRate
             << " dropTimeout=" << dropTimeout
             << " avgWaitMs=" << std::fixed << std::setprecision (3) << avgWaitMs
             << std::endl;
@@ -1398,7 +1436,8 @@ PrintPerceptionResources ()
                 << " comm=" << satmac->GetCommunicationSlotNum ();
       if (satmac->IsPerceptionSlotValid () && start >= 0 && length > 0)
         {
-          std::cout << " perception=" << start << "-"
+          const bool candidate = std::string (satmac->GetPerceptionResourceStateName ()) == "requesting";
+          std::cout << (candidate ? " candidate=" : " perception=") << start << "-"
                     << start + static_cast<int> (length) - 1
                     << " length=" << length;
         }
@@ -1406,7 +1445,7 @@ PrintPerceptionResources ()
         {
           std::cout << " perception=none length=0";
         }
-      std::cout << std::endl;
+      std::cout << " state=" << satmac->GetPerceptionResourceStateName () << std::endl;
     }
 }
 
@@ -1523,11 +1562,83 @@ InstallTraceMobility ()
   ns2.Install ();
 }
 
+// 权重对应1/5/10槽节点，自动归一化；整数附近校正后取整，余数统一归1槽。
+static void ConfigurePerceptionTypes ()
+{
+  g_perceptionSlotsByNode.assign (numVeh, g_perceptionRequiredSlots);
+  if (g_perceptionTypeRatios.empty ()) return;
+  std::istringstream input (g_perceptionTypeRatios);
+  double ratios[3];
+  for (unsigned i = 0; i < 3; ++i)
+    {
+      std::string token;
+      NS_ABORT_MSG_IF (!std::getline (input, token, ','), "perceptionTypeRatios needs three values");
+      std::istringstream number (token);
+      NS_ABORT_MSG_IF (!(number >> ratios[i]) || !std::isfinite (ratios[i]) || ratios[i] < 0,
+                       "perceptionTypeRatios values must be finite and non-negative");
+      number >> std::ws;
+      NS_ABORT_MSG_IF (!number.eof (), "Invalid perceptionTypeRatios value");
+    }
+  NS_ABORT_MSG_IF (!input.eof (), "perceptionTypeRatios needs exactly three values");
+  // 先按最大权重缩放，避免有限但很大的输入在求和时溢出。
+  const double maxWeight = std::max (ratios[0], std::max (ratios[1], ratios[2]));
+  NS_ABORT_MSG_IF (maxWeight <= 0.0, "perceptionTypeRatios needs at least one positive weight");
+  for (double& ratio : ratios) ratio /= maxWeight;
+  const double sum = ratios[0] + ratios[1] + ratios[2];
+  uint32_t counts[3];
+  constexpr double integerTolerance = 1e-9; // 单位为节点数，不是比例。
+  for (unsigned i = 0; i < 3; ++i)
+    {
+      ratios[i] /= sum;
+      double expected = numVeh * ratios[i];
+      const double nearest = std::round (expected);
+      if (std::abs (expected - nearest) <= integerTolerance)
+        expected = nearest;
+      counts[i] = static_cast<uint32_t> (std::floor (expected));
+    }
+  NS_ABORT_MSG_IF (counts[0]+counts[1]+counts[2] > numVeh, "Invalid type counts");
+  counts[0] += numVeh - counts[0] - counts[1] - counts[2];
+  g_perceptionSlotsByNode.clear ();
+  const uint32_t lengths[] = {1, 5, 10};
+  for (unsigned i = 0; i < 3; ++i)
+    g_perceptionSlotsByNode.insert (g_perceptionSlotsByNode.end (), counts[i], lengths[i]);
+  // 固定独立流，不占用通信及应用已有的随机流编号；只在启动时打乱一次。
+  auto random = CreateObjectWithAttributes<UniformRandomVariable> ("Stream", IntegerValue (900000));
+  for (uint32_t i = numVeh; i > 1; --i)
+    std::swap (g_perceptionSlotsByNode[i-1], g_perceptionSlotsByNode[random->GetInteger (0, i-1)]);
+  std::cout << "PerceptionTypes: weights=" << g_perceptionTypeRatios
+            << " ratios=" << ratios[0] << "," << ratios[1] << "," << ratios[2]
+            << " counts=" << counts[0] << "," << counts[1] << "," << counts[2]
+            << " remainderTo=1" << std::endl;
+  for (uint32_t i = 0; i < numVeh; ++i)
+    std::cout << "PerceptionType: node=" << i << " requiredSlots=" << g_perceptionSlotsByNode[i] << std::endl;
+}
+
+static void PrintPerceptionTypeSummary ()
+{
+  if (g_perceptionTypeRatios.empty ()) return;
+  for (uint32_t length : {1u, 5u, 10u})
+    {
+      uint64_t requests=0, completed=0, timeout=0; uint32_t nodes=0;
+      for (uint32_t i=0; i<g_perceptionSatmacs.size (); ++i)
+        if (g_perceptionSlotsByNode[i]==length && g_perceptionSatmacs[i])
+          {
+            ++nodes;
+            requests+=g_perceptionSatmacs[i]->GetPerceptionRequestCount ();
+            completed+=g_perceptionSatmacs[i]->GetPerceptionExecuteCount ();
+            timeout+=g_perceptionSatmacs[i]->GetPerceptionDropTimeoutCount ();
+          }
+      std::cout << "PerceptionTypeSummary: requiredSlots=" << length << " nodes=" << nodes
+                << " requests=" << requests << " completed=" << completed << " dropTimeout=" << timeout << std::endl;
+    }
+}
+
 int
 main (int argc, char *argv[])
   {
 
     CommandLine cmd;
+    cmd.AddValue ("perceptionTypeRatios", "Non-negative weights for 1,5,10 slots (e.g. 1,1,1); normalized automatically; remainder goes to 1-slot nodes", g_perceptionTypeRatios);
     cmd.AddValue ("scenarioMode",
                   "Scenario mode: trace, small-static, or carla",
                   scenarioMode);
@@ -1608,6 +1719,7 @@ main (int argc, char *argv[])
     NS_ABORT_MSG_IF (g_enableCarlaPerception && !g_enablePerceptionDemand,
                      "CARLA perception reads are triggered by perception demands; enable --enablePerceptionDemand=1 together with --enableCarlaPerception=1");
 
+    ConfigurePerceptionTypes ();
     if (g_enablePerceptionDemand)
       {
         NS_ABORT_MSG_IF (g_perceptionRequiredSlots != 1 &&
@@ -1617,7 +1729,7 @@ main (int argc, char *argv[])
                   << " enabled=1"
                   << " intervalMs=" << g_perceptionIntervalMs
                   << " firstDelayMs=" << g_perceptionFirstDelayMs
-                  << " requiredSlots=" << g_perceptionRequiredSlots
+                  << " requiredSlots=" << (g_perceptionTypeRatios.empty () ? std::to_string (g_perceptionRequiredSlots) : "mixed")
                   << " deadlineMs=100"
                   << " twoHopReuse="
                   << (g_enablePerceptionTwoHopReuse ? 1 : 0)
@@ -1672,6 +1784,7 @@ main (int argc, char *argv[])
                     if (g_enablePerceptionDemand)
                       {
                         PrintFinalPerceptionSummary ();
+                        PrintPerceptionTypeSummary ();
                         PrintPerceptionResources ();
                       }
 					PrintCarlaPerceptionSummary ();
@@ -1812,6 +1925,14 @@ void config()
 		NS_ABORT_MSG_IF(tdmaWifi->GetPhy()->GetFrequency() != 5900 ||
 		                  csmaWifiDevice->GetPhy()->GetFrequency() != 5900,
 		                "TDMA and CSMA PHYs must both use 5.9 GHz");
+
+        Ptr<OcbWifiMac> feedbackMac = DynamicCast<OcbWifiMac> (tdmaWifi->GetMac ());
+        Ptr<TdmaSatmac> feedbackSatmac = feedbackMac
+          ? DynamicCast<TdmaSatmac> (feedbackMac->GetTdmaObject ()) : nullptr;
+        NS_ABORT_MSG_IF (!feedbackSatmac, "Missing SATMAC for local feedback");
+        const bool feedbackConnected = tdmaWifi->GetPhy ()->TraceConnectWithoutContext (
+          "PhyTxBegin", MakeBoundCallback (&RecordPeriodicPhyAccess, feedbackSatmac));
+        NS_ABORT_MSG_IF (!feedbackConnected, "Unable to connect periodic access feedback");
 
 		Ptr<Node> receiverNode = allNodesCon.Get(i);
 		g_collisionSenderNodes[tdmaWifi->GetMac()->GetAddress()] = receiverNode;
@@ -1955,6 +2076,19 @@ void config()
 									   chAccessMode,
 									   // tx max delay before transmit, in ms
 									   MilliSeconds (m_txMaxDelayMs));
+
+          // Helper安装完成、Simulator::Run之前，设置各节点应用的固定需求类型。
+          if (!g_perceptionTypeRatios.empty ())
+            for (uint32_t i=0; i<allNodesCon.GetN (); ++i)
+              {
+                uint32_t configured=0;
+                for (uint32_t j=0; j<allNodesCon.Get(i)->GetNApplications (); ++j)
+                  {
+                    auto app=DynamicCast<BsmApplication> (allNodesCon.Get(i)->GetApplication(j));
+                    if (app) { app->SetAttribute ("PerceptionRequiredSlots", UintegerValue(g_perceptionSlotsByNode.at(i))); ++configured; }
+                  }
+                NS_ABORT_MSG_IF(configured!=1, "Expected one BsmApplication per node");
+              }
 
     	  // fix random number streams
     	  m_streamIndex += m_waveBsmHelper.AssignStreams (allNodesCon, m_streamIndex);

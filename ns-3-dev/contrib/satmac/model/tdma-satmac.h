@@ -10,6 +10,7 @@
 #include "ns3/random-variable-stream.h"
 #include "ns3/mobility-model.h"
 #include <deque>
+#include <map>
 #include <vector>
 #include <string>
 #include "ns3/vector.h"
@@ -144,12 +145,28 @@ public:
                            bool adjustEnabled,
                            double adjustRatioLow,
                            double adjustRatioHigh);
+  // 本节点最近已结算窗口的反馈；无样本时valid=false，不能将零值解释为性能良好。
+  struct LocalFeedbackMetrics
+  {
+    Time communicationAccessDelay = Seconds (0);//通信平均接入时延
+    uint64_t communicationSamples = 0;
+    Time communicationWindowStart = Seconds (0);
+    bool communicationValid = false;
+    double perceptionSuccessRate = 0.0;//感知完成率
+    uint64_t perceptionGenerated = 0;
+    uint64_t perceptionCompleted = 0;
+    Time perceptionWindowStart = Seconds (0);
+    bool perceptionValid = false;
+  };
+  void RecordPeriodicAccessDelay (Time delay);
+  LocalFeedbackMetrics GetLocalFeedbackMetrics () const;
   bool RequestPerception (uint32_t requiredSlots = 1);
   bool IsPerceptionExecuting (void) const;
   uint32_t GetPerceptionRequestCount (void) const;
   uint32_t GetPerceptionAcceptCount (void) const;
   uint32_t GetPerceptionExecuteCount (void) const;
   uint32_t GetPerceptionInterruptedCount () const { return perception_interrupted_count_; }
+  const char* GetPerceptionResourceStateName () const;
   uint32_t GetPerceptionResourceLength () const { return perception_slot_count_; }
   uint32_t GetPerceptionDropQueueFullCount (void) const;
   uint32_t GetPerceptionDropTimeoutCount (void) const;
@@ -351,7 +368,7 @@ private:
   void TxQueueStart (uint32_t index);
   void TxQueueStop (uint32_t index);
   void SendPacketDown (Time remainingTime);
-  void SendFiDown (Ptr<Packet> packet, WifiMacHeader hdr);
+  void SendFiDown (Ptr<Packet> packet, WifiMacHeader hdr, uint64_t perceptionGeneration, int perceptionFrame, bool perceptionClaim);
 
   void WaitWifiState(void);
 
@@ -567,6 +584,34 @@ struct PerceptionRequest
 };
 
 int m_start_delay_frames;
+// 一秒窗口，按时间编号；结算后删除旧桶，不保存逐包/逐任务历史。
+struct LocalFeedbackWindow
+{
+  uint64_t communicationSamples = 0;
+  Time communicationDelaySum = Seconds (0);
+  uint64_t perceptionGenerated = 0;
+  uint64_t perceptionCompleted = 0;
+  Time latestDeadline = Seconds (0);
+};
+std::map<int64_t, LocalFeedbackWindow> m_localFeedbackWindows;
+LocalFeedbackMetrics m_localFeedbackMetrics;
+EventId m_localFeedbackEvent;
+int64_t m_nextCommunicationWindow = 0;
+int64_t m_nextPerceptionWindow = 0;
+// 两个连续成熟窗口满足条件才形成一次扩帧请求
+uint32_t m_feedbackExpandStreak = 0;
+bool m_feedbackExpandPending = false;
+// 通信接入时延连续两个有效窗口超过70ms时，请求缩帧。
+uint32_t m_feedbackShrinkStreak = 0;
+bool m_feedbackShrinkPending = false;
+void ResetShrinkFeedback ();
+void EvaluateShrinkFeedback (const LocalFeedbackWindow& window);
+void ResetExpansionFeedback ();
+void EvaluateExpansionFeedback (const LocalFeedbackWindow& window);
+void ResetLocalFeedback ();
+void UpdateLocalFeedback ();
+void RecordPerceptionGenerated (Time generatedAt);
+void RecordPerceptionCompleted (Time generatedAt);
 std::deque<PerceptionRequest> m_perceptionQueue;
 uint32_t m_perceptionQueueLimit;
 Time m_perceptionMaxDelay; //从任务产生到完成的期限
@@ -587,7 +632,34 @@ Time perception_total_wait_time_;
 Callback<void, int, Time> m_perceptionReadCallback;
 int perception_slot_num_; //当前节点本地选出来的感知 slot 编号
 uint32_t perception_slot_count_; //本节点实际保留的资源长度；未分配为0，当前运行只分配1槽
-bool perception_slot_valid_;  //这个感知 slot 当前是否有效
+bool perception_slot_valid_;  //候选范围有效不等于已经允许执行
+  enum class PerceptionResourceState { NONE, REQUESTING, RESERVED };
+  PerceptionResourceState m_perceptionResourceState = PerceptionResourceState::NONE;
+  uint64_t m_perceptionGeneration = 0; //本地申请身份，防止延迟发送的旧FI确认新申请
+  bool m_perceptionAdvertised = false;
+  bool m_perceptionClaimPrepared = false; //仅FI构造前复查成功后，才允许写入自身占用
+  Time m_perceptionAdvertisedAt; //首次成功通告时间，帧长变化不清零
+  int m_perceptionRequestFrame = 0; //当前申请报文的帧长，用于拦截旧FI，不是确认等待时长
+  Time m_perceptionRetryAt;
+  Ptr<UniformRandomVariable> m_perceptionBackoffRandom; //独立随机流，不消耗通信选槽随机数
+  // 迁移
+  int m_perceptionMoveStartSlot = -1;
+  uint32_t m_perceptionMoveSlotCount = 0;
+  int m_perceptionMoveFrame = 0;
+  bool m_perceptionMovePrepared = false;
+  bool m_perceptionMoveAdvertised = false;
+  Time m_perceptionMoveAdvertisedAt;
+  bool BeginPerceptionMove ();
+  bool IsPerceptionMoveValid () const;
+  void PreparePerceptionMove ();
+  void CheckPerceptionMoveAdmission ();
+  void ClearPerceptionMove ();
+  bool IsPerceptionAllocationValid () const; //候选检查与已声明资源检查分离
+  void RefreshPerceptionRequestFrame (); // 有效申请随帧长变化重新通告，不释放资源
+  void PreparePerceptionClaim ();
+  void AbandonPerceptionClaim ();
+  void CheckPerceptionAdmission ();
+  void BackoffPerceptionRequest ();
 bool perception_two_hop_reuse_enabled_; //是否允许复用两跳邻居的感知 slot
 uint32_t perception_two_hop_reuse_selection_count_; //临时验证：选择两跳感知资源的次数
 uint32_t perception_invalid_one_hop_selection_count_; //临时验证：错误选择一跳感知资源的次数
@@ -661,6 +733,7 @@ private:
   void RefreshRunConfig ();
   double get_available_slot_group_ratio();
   int adj_BCH_Sg();
+  int adj_BCH_PerceptionSg(); //仅返回五槽组布局调整的BS候选，不直接迁移
   void sg_opration(Ptr<Packet> p);
   void SendSgiDown(Ptr<Packet> packet, WifiMacHeader header);
   void CleanupExpiredPerceptionRequests (void);
@@ -675,7 +748,6 @@ private:
   void MarkLocalPerceptionResourceSlot (void);
   bool IsLocalPerceptionResourceSlot (int slot) const;
   bool IsLocalPerceptionResourceValid (void) const;
-  void OverlayLocalPerceptionResource (std::vector<slot_tag>& tags) const;
   void ApplyReceivedResourceDemandType (slot_tag& localTag,
                                         const slot_tag& recvTag) const;
   bool IsReusableTwoHopPerceptionSlot (int slot) const;
@@ -696,6 +768,10 @@ private:
   // 只查询候选，不修改FI或分配状态；由UpdateLocalPerceptionSlot提交分配。
   bool IsPerceptionBlockAvailable (int start, uint32_t requiredSlots) const;
   int SelectFixedGroupPerceptionBlock (uint32_t requiredSlots) const;
+  // 仅查询缩帧后前半帧的候选，尚未接入迁移流程。
+  int SelectFrontHalfPerceptionBlock (uint32_t requiredSlots) const;
+  int SelectFixedGroupPerceptionBlockInRange (uint32_t requiredSlots,
+                                             int endSlotExclusive) const;
   bool IsSlotFreeForSlotGroup (int slot) const;
   int GetSlotGroupMaxConsecutiveFreeSlots (int slotGroup,
                                            int unavailableSlot = -1) const;

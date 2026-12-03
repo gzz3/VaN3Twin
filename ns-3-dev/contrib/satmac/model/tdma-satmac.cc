@@ -288,6 +288,7 @@ TdmaSatmac::TdmaSatmac ()
   m_queue = CreateObject<TdmaMacQueue> ();
   m_queue->SetTdmaMacTxDropCallback (MakeCallback (&TdmaSatmac::NotifyTxDrop, this));
   m_uniformRandomVariable = CreateObject<UniformRandomVariable> ();
+
   m_transmissionListener = new TransmissionListenerUseless ();
 
   adj_single_slot_ena_ = 0;
@@ -489,6 +490,7 @@ void
 TdmaSatmac::Start (void)
 {
   NS_LOG_FUNCTION (this);
+  ResetLocalFeedback ();
   g_startCallCount++;
   uintptr_t thisPtr = reinterpret_cast<uintptr_t> (this);
   if (g_firstStartPtr == 0)
@@ -499,6 +501,13 @@ TdmaSatmac::Start (void)
     {
       g_startPtrMismatchCount++;
     }
+  ClearPerceptionMove ();
+  m_perceptionResourceState = PerceptionResourceState::NONE;
+  m_perceptionAdvertised = false;
+  m_perceptionClaimPrepared = false;
+  ++m_perceptionGeneration;
+  m_perceptionRequestFrame = 0;
+  m_perceptionRetryAt = Seconds (0);
   total_slot_count_ = 0;
   slot_count_ = 0;
   // Match the original lahmac SATMAC startup semantics: all nodes use slot 1
@@ -611,6 +620,148 @@ TdmaSatmac::RefreshRunConfig ()
   adjRatio_high_sg = RunNumber::GetInstance ().GetAdjRatioHighSg ();
 }
 
+void
+TdmaSatmac::ResetLocalFeedback ()
+{
+  Simulator::Cancel (m_localFeedbackEvent);
+  m_localFeedbackWindows.clear ();
+  m_localFeedbackMetrics = LocalFeedbackMetrics ();
+  ResetExpansionFeedback ();
+  ResetShrinkFeedback ();
+  m_nextCommunicationWindow = Simulator::Now ().GetNanoSeconds () / 1000000000LL;
+  m_nextPerceptionWindow = m_nextCommunicationWindow;
+  // 跨过边界一个仿真时间步，保证边界处的完成事件已执行。
+  m_localFeedbackEvent = Simulator::Schedule (
+    Seconds (m_nextCommunicationWindow + 1) + TimeStep (1) - Simulator::Now (),
+    &TdmaSatmac::UpdateLocalFeedback, this);
+}
+
+void
+TdmaSatmac::RecordPeriodicAccessDelay (Time delay)
+{
+  if (delay.IsNegative ())
+    return;
+  auto& window = m_localFeedbackWindows[Simulator::Now ().GetNanoSeconds () / 1000000000LL];
+  ++window.communicationSamples;
+  window.communicationDelaySum += delay;
+}
+
+void
+TdmaSatmac::RecordPerceptionGenerated (Time generatedAt)
+{
+  auto& window = m_localFeedbackWindows[generatedAt.GetNanoSeconds () / 1000000000LL];
+  ++window.perceptionGenerated;
+  window.latestDeadline = std::max (window.latestDeadline, generatedAt + m_perceptionMaxDelay);
+}
+
+void
+TdmaSatmac::RecordPerceptionCompleted (Time generatedAt)
+{
+  const int64_t index = generatedAt.GetNanoSeconds () / 1000000000LL;
+  auto it = m_localFeedbackWindows.find (index);
+  // 只给已登记的同一产生窗口计数；调用方已检查按时完成。
+  NS_ASSERT (index >= m_nextPerceptionWindow && it != m_localFeedbackWindows.end ());
+  ++it->second.perceptionCompleted;
+}
+
+TdmaSatmac::LocalFeedbackMetrics
+TdmaSatmac::GetLocalFeedbackMetrics () const
+{
+  return m_localFeedbackMetrics;
+}
+
+void
+TdmaSatmac::ResetExpansionFeedback ()
+{
+  m_feedbackExpandStreak = 0;
+  m_feedbackExpandPending = false;
+}
+
+void
+TdmaSatmac::EvaluateExpansionFeedback (const LocalFeedbackWindow& window)
+{
+  // 实验阈值：成功率<80%、平均接入时延<40ms，连续两个1秒窗口。
+  constexpr double successLow = 0.8;
+  const Time delayLimit = MilliSeconds (40);
+  constexpr uint32_t requiredWindows = 2;
+  const bool valid = window.communicationSamples > 0 && window.perceptionGenerated > 0;
+  const double success = window.perceptionGenerated == 0 ? 0.0 :
+    static_cast<double> (window.perceptionCompleted) / window.perceptionGenerated;
+  const Time delay = window.communicationSamples == 0 ? Seconds (0) :
+    NanoSeconds (window.communicationDelaySum.GetNanoSeconds () / window.communicationSamples);
+  //std::cerr << "TRACE t=" << Simulator::Now().GetMicroSeconds() << " sti=" << global_sti << " feedback success=" << success << " samples=" << window.perceptionGenerated << " commUs=" << delay.GetMicroSeconds() << " streakBefore=" << m_feedbackExpandStreak << std::endl;
+  if (!valid || success >= successLow || delay >= delayLimit)
+    {
+      ResetExpansionFeedback ();
+      return;
+    }
+  if (m_feedbackExpandStreak < requiredWindows)
+    ++m_feedbackExpandStreak;
+  m_feedbackExpandPending = m_feedbackExpandStreak >= requiredWindows;
+}
+
+void
+TdmaSatmac::ResetShrinkFeedback ()
+{
+  m_feedbackShrinkStreak = 0;
+  m_feedbackShrinkPending = false;
+}
+
+void
+TdmaSatmac::EvaluateShrinkFeedback (const LocalFeedbackWindow& window)
+{
+  // 仅评价已成熟的通信窗口；无样本或平均值不超过70ms即中断连续计数。
+  const Time delayLimit = MilliSeconds (70);
+  constexpr uint32_t requiredWindows = 2;
+  if (window.communicationSamples == 0 ||
+      window.communicationDelaySum <= delayLimit * window.communicationSamples)
+    {
+      ResetShrinkFeedback ();
+      return;
+    }
+  if (m_feedbackShrinkStreak < requiredWindows)
+    ++m_feedbackShrinkStreak;
+  m_feedbackShrinkPending = m_feedbackShrinkStreak >= requiredWindows;
+}
+
+void
+TdmaSatmac::UpdateLocalFeedback ()
+{
+  const Time now = Simulator::Now ();
+  while (Seconds (m_nextCommunicationWindow + 1) < now)
+    {
+      const auto& window = m_localFeedbackWindows[m_nextCommunicationWindow];
+      m_localFeedbackMetrics.communicationWindowStart = Seconds (m_nextCommunicationWindow);
+      m_localFeedbackMetrics.communicationSamples = window.communicationSamples;
+      m_localFeedbackMetrics.communicationValid = window.communicationSamples != 0;
+      m_localFeedbackMetrics.communicationAccessDelay = window.communicationSamples == 0
+        ? Seconds (0) : NanoSeconds (window.communicationDelaySum.GetNanoSeconds () /
+                                     window.communicationSamples);
+      EvaluateShrinkFeedback (window);
+      ++m_nextCommunicationWindow;
+    }
+  while (Seconds (m_nextPerceptionWindow + 1) + m_perceptionMaxDelay < now)
+    {
+      const auto& window = m_localFeedbackWindows[m_nextPerceptionWindow];
+      if (window.latestDeadline >= now)
+        break;
+      m_localFeedbackMetrics.perceptionWindowStart = Seconds (m_nextPerceptionWindow);
+      m_localFeedbackMetrics.perceptionGenerated = window.perceptionGenerated;
+      m_localFeedbackMetrics.perceptionCompleted = window.perceptionCompleted;
+      m_localFeedbackMetrics.perceptionValid = window.perceptionGenerated != 0;
+      m_localFeedbackMetrics.perceptionSuccessRate = window.perceptionGenerated == 0
+        ? 0.0 : static_cast<double> (window.perceptionCompleted) / window.perceptionGenerated;
+      // 两项使用同一个窗口；每个窗口只评价一次，不混用最近的不同窗口结果。
+      EvaluateExpansionFeedback (window);
+      ++m_nextPerceptionWindow;
+    }
+  const int64_t firstNeeded = std::min (m_nextCommunicationWindow, m_nextPerceptionWindow);
+  m_localFeedbackWindows.erase (m_localFeedbackWindows.begin (),
+                               m_localFeedbackWindows.lower_bound (firstNeeded));
+  m_localFeedbackEvent = Simulator::Schedule (Seconds (1),
+                                            &TdmaSatmac::UpdateLocalFeedback, this);
+}
+
 bool
 TdmaSatmac::RequestPerception (uint32_t requiredSlots)   //感知需求入队
 {
@@ -624,6 +775,7 @@ TdmaSatmac::RequestPerception (uint32_t requiredSlots)   //感知需求入队
       return false;
     }
 
+  RecordPerceptionGenerated (Simulator::Now ());
   CleanupExpiredPerceptionRequests ();
 
   if (m_perceptionQueue.size () >= m_perceptionQueueLimit)
@@ -871,6 +1023,7 @@ TdmaSatmac::CleanupExpiredPerceptionRequests (void)
           break;
         }
 
+      //std::cerr << "TRACE t=" << Simulator::Now().GetMicroSeconds() << " sti=" << global_sti << " expire born=" << request.requestTime.GetMicroSeconds() << " slot=" << perception_slot_num_ << " frame=" << m_frame_len << std::endl;
       ++perception_drop_timeout_count_;
       m_perceptionQueue.pop_front ();
     }
@@ -896,7 +1049,8 @@ bool
 TdmaSatmac::ExecutePendingPerceptionRequest (void) //感知需求出队
 {
   CleanupExpiredPerceptionRequests ();
-  if (m_perceptionExecuting || m_perceptionQueue.empty ())
+  if (m_perceptionResourceState != PerceptionResourceState::RESERVED ||
+      m_perceptionExecuting || m_perceptionQueue.empty ())
     {
       return false;
     }
@@ -928,7 +1082,8 @@ TdmaSatmac::ExecutePendingPerceptionRequest (void) //感知需求出队
 bool
 TdmaSatmac::IsActivePerceptionResourceValid () const
 {
-  return (node_state_ == NODE_WORK_FI || node_state_ == NODE_WORK_ADJ) &&
+  return m_perceptionResourceState == PerceptionResourceState::RESERVED &&
+         (node_state_ == NODE_WORK_FI || node_state_ == NODE_WORK_ADJ) &&
          slot_num_ >= 0 && slot_num_ < m_frame_len &&
          m_frame_len == m_activePerceptionFrameLength &&
          perception_slot_num_ == m_activePerceptionStartSlot &&
@@ -963,6 +1118,7 @@ TdmaSatmac::CompletePerceptionRequest (void)
   m_perceptionExecuting = false;
   if (Simulator::Now () <= m_activePerceptionRequest.requestTime + m_perceptionMaxDelay)
     {
+      RecordPerceptionCompleted (m_activePerceptionRequest.requestTime);
       ++perception_execute_count_; //兼容旧接口：现在仅计按时完成的任务
       perception_total_wait_time_ += m_activePerceptionWait;
     }
@@ -972,10 +1128,143 @@ TdmaSatmac::CompletePerceptionRequest (void)
     }
 }
 
+// 仅建立候选：由adjFrameLen在满足缩帧整理条件且本次未改变帧长时调用。
+bool
+TdmaSatmac::BeginPerceptionMove ()
+{
+  if (m_perceptionMoveStartSlot >= 0 || node_state_ != NODE_WORK_FI ||
+      !adj_frame_ena_ || m_frame_len <= adj_frame_lower_bound_ ||
+      m_perceptionResourceState != PerceptionResourceState::RESERVED ||
+      !IsLocalPerceptionResourceValid () ||
+      perception_slot_num_ + perception_slot_count_ <= static_cast<uint32_t> (m_frame_len / 2))
+    return false;
+  const int candidate = SelectFrontHalfPerceptionBlock (perception_slot_count_);
+  // 本阶段只处理不重叠迁移，清理新候选绝不能触碰正在服务的旧块。
+  if (candidate < 0 || candidate + static_cast<int> (perception_slot_count_) > perception_slot_num_)
+    return false;
+  m_perceptionMoveStartSlot = candidate;
+  m_perceptionMoveSlotCount = perception_slot_count_;
+  m_perceptionMoveFrame = m_frame_len;
+  return true;
+}
+
+bool
+TdmaSatmac::IsPerceptionMoveValid () const
+{
+  if (m_perceptionMoveStartSlot < 0 || m_perceptionMoveFrame != m_frame_len ||
+      m_perceptionResourceState != PerceptionResourceState::RESERVED ||
+      node_state_ != NODE_WORK_FI || !IsLocalPerceptionResourceValid () ||
+      m_perceptionMoveSlotCount != perception_slot_count_ ||
+      m_perceptionMoveStartSlot + m_perceptionMoveSlotCount >
+          static_cast<uint32_t> (m_frame_len / 2) ||
+      !IsPerceptionBlockAvailable (m_perceptionMoveStartSlot, m_perceptionMoveSlotCount))
+    return false;
+  if (m_perceptionMovePrepared)
+    for (uint32_t i = 0; i < m_perceptionMoveSlotCount; ++i)
+      {
+        const auto& tag = collected_fi_->slot_describe[m_perceptionMoveStartSlot + i];
+        if (tag.sti != global_sti || tag.busy != SLOT_1HOP ||
+            tag.resource_demand_type != RESOURCE_DEMAND_PERCEPTION)
+          return false;
+      }
+  return true;
+}
+
+void
+TdmaSatmac::ClearPerceptionMove ()
+{
+  if (m_perceptionMoveStartSlot < 0)
+    return;
+  if (m_perceptionMovePrepared && collected_fi_ && collected_fi_->slot_describe)
+    for (uint32_t i = 0; i < m_perceptionMoveSlotCount; ++i)
+      {
+        const int slot = m_perceptionMoveStartSlot + i;
+        if (slot >= collected_fi_->frame_len) break;
+        auto& tag = collected_fi_->slot_describe[slot];
+        if (tag.sti != global_sti || tag.resource_demand_type != RESOURCE_DEMAND_PERCEPTION)
+          continue;
+        if (tag.busy == SLOT_COLLISION)
+          tag.sti = 0; // 保留冲突老化，不覆盖邻居的新声明。
+        else
+          tag = slot_tag ();
+      }
+  m_perceptionMoveStartSlot = -1;
+  m_perceptionMoveSlotCount = 0;
+  m_perceptionMoveFrame = 0;
+  m_perceptionMovePrepared = false;
+  m_perceptionMoveAdvertised = false;
+  m_perceptionMoveAdvertisedAt = Seconds (0);
+  ++m_perceptionGeneration; // 禁止延迟FI重新声明已撤销的候选。
+}
+
+void
+TdmaSatmac::PreparePerceptionMove ()
+{
+  if (m_perceptionMoveStartSlot < 0) return;
+  if (!IsPerceptionMoveValid ())
+    {
+      ClearPerceptionMove ();
+      return;
+    }
+  if (m_perceptionMovePrepared) return;
+  for (uint32_t i = 0; i < m_perceptionMoveSlotCount; ++i)
+    {
+      auto& tag = collected_fi_->slot_describe[m_perceptionMoveStartSlot + i];
+      tag = slot_tag ();
+      tag.sti = global_sti;
+      tag.busy = SLOT_1HOP;
+      tag.resource_demand_type = RESOURCE_DEMAND_PERCEPTION;
+      tag.count_2hop = tag.count_3hop = 1;
+      tag.life_time = slot_lifetime_frame_;
+      tag.existed = 1;
+    }
+  m_perceptionMovePrepared = true;
+  ++m_perceptionGeneration;
+}
+
+// 仅在自己的BS合并FI之后调用：新块申请成立后再切换，旧块不中途停用。
+void
+TdmaSatmac::CheckPerceptionMoveAdmission ()
+{
+  if (m_perceptionMoveStartSlot < 0) return;
+  if (!IsPerceptionMoveValid ())
+    {
+      ClearPerceptionMove ();
+      return;
+    }
+  if (!m_perceptionMovePrepared || !m_perceptionMoveAdvertised ||
+      Simulator::Now ().GetTimeStep () / GetSlotTime ().GetTimeStep () <=
+          m_perceptionMoveAdvertisedAt.GetTimeStep () / GetSlotTime ().GetTimeStep () ||
+      m_perceptionExecuting)
+    return;
+
+  // 有任务执行时留到后续BS重查；这里旧块、新块均已逐槽验证有效。
+  // 只释放自己的旧声明，保留新块的本地表记录。
+  for (uint32_t i = 0; i < perception_slot_count_; ++i)
+    {
+      auto& tag = collected_fi_->slot_describe[perception_slot_num_ + i];
+      if (tag.sti == global_sti && tag.busy == SLOT_1HOP &&
+          tag.resource_demand_type == RESOURCE_DEMAND_PERCEPTION)
+        tag = slot_tag ();
+    }
+  perception_slot_num_ = m_perceptionMoveStartSlot;
+  perception_slot_count_ = m_perceptionMoveSlotCount;
+  m_perceptionRequestFrame = m_frame_len;
+  m_perceptionAdvertised = true;
+  m_perceptionAdvertisedAt = m_perceptionMoveAdvertisedAt;
+  perception_idle_frame_count_ = 0;
+  // 新块已经成为服务块，清理迁移记录时不能再清除它的时隙表记录。
+  m_perceptionMovePrepared = false;
+  ClearPerceptionMove (); // 同时更新版本，阻止旧FI重新声明已释放的旧块。
+}
+
 bool//判断某个槽是否属于本节点保留的资源块
 TdmaSatmac::IsLocalPerceptionResourceSlot (int slot) const
 {
-  return perception_slot_valid_ && perception_slot_num_ >= 0 &&
+  if (m_perceptionMovePrepared && slot >= m_perceptionMoveStartSlot &&
+      static_cast<uint32_t> (slot - m_perceptionMoveStartSlot) < m_perceptionMoveSlotCount)
+    return true;
+  return m_perceptionClaimPrepared && perception_slot_valid_ && perception_slot_num_ >= 0 &&
          slot >= perception_slot_num_ &&
          static_cast<uint32_t> (slot - perception_slot_num_) < perception_slot_count_;
 }
@@ -983,14 +1272,33 @@ TdmaSatmac::IsLocalPerceptionResourceSlot (int slot) const
 bool
 TdmaSatmac::IsLocalPerceptionResourceValid (void) const
 {
-  return perception_slot_valid_ &&
-         IsPerceptionBlockAvailable (perception_slot_num_, perception_slot_count_);
+  if (!m_perceptionClaimPrepared || !perception_slot_valid_ ||
+      !IsPerceptionBlockAvailable (perception_slot_num_, perception_slot_count_))
+    {
+      return false;
+    }
+  for (uint32_t offset = 0; offset < perception_slot_count_; ++offset)
+    {
+      const slot_tag& tag = collected_fi_->slot_describe[perception_slot_num_ + offset];
+      if (tag.sti != global_sti || tag.busy != SLOT_1HOP ||
+          tag.resource_demand_type != RESOURCE_DEMAND_PERCEPTION)
+        {
+          return false;
+        }
+    }
+  return true;
 }
 
 void
 TdmaSatmac::ClearLocalPerceptionResourceMark (void)
 {
-  if (perception_slot_num_ < 0 || collected_fi_ == nullptr ||
+  ClearPerceptionMove ();
+  const bool hadClaim = m_perceptionClaimPrepared;
+  m_perceptionResourceState = PerceptionResourceState::NONE;
+  m_perceptionAdvertised = false;
+  m_perceptionClaimPrepared = false;
+  ++m_perceptionGeneration;
+  if (!hadClaim || perception_slot_num_ < 0 || collected_fi_ == nullptr ||
       collected_fi_->slot_describe == nullptr)
     {
       return;
@@ -1000,6 +1308,13 @@ TdmaSatmac::ClearLocalPerceptionResourceMark (void)
        static_cast<uint32_t> (slot - perception_slot_num_) < perception_slot_count_; ++slot)
     {
       slot_tag& tag = collected_fi_->slot_describe[slot];
+      if (tag.resource_demand_type == RESOURCE_DEMAND_PERCEPTION &&
+          tag.sti == global_sti && tag.busy == SLOT_COLLISION)
+        {
+          // 已放弃的冲突槽不再声称自己是所有者；保留冲突及其老化期限。
+          tag.sti = 0;
+          continue;
+        }
       if (tag.resource_demand_type != RESOURCE_DEMAND_PERCEPTION ||
           tag.busy == SLOT_COLLISION || tag.locker)
         {
@@ -1038,30 +1353,25 @@ TdmaSatmac::MarkLocalCommunicationResourceSlot (void)
 void
 TdmaSatmac::MarkLocalPerceptionResourceSlot (void)
 {
+  if (!m_perceptionClaimPrepared)
+    {
+      return; //仅保存候选时，不能在每槽更新中提前写入占用
+    }
   // 整段预检通过才写入，不能只标记可用的半段资源。
-  if (!IsLocalPerceptionResourceValid ())
+  if (!perception_slot_valid_ ||
+      !IsPerceptionBlockAvailable (perception_slot_num_, perception_slot_count_))
     {
       return;
     }
   for (uint32_t offset = 0; offset < perception_slot_count_; ++offset)
     {
       slot_tag& tag = collected_fi_->slot_describe[perception_slot_num_ + offset];
-      tag.resource_demand_type = RESOURCE_DEMAND_PERCEPTION;
-    }
-}
-
-void
-TdmaSatmac::OverlayLocalPerceptionResource (std::vector<slot_tag>& tags) const
-{
-  if (!IsLocalPerceptionResourceValid () ||
-      tags.size () < static_cast<size_t> (perception_slot_num_) + perception_slot_count_)
-    {
-      return;
-    }
-  // 只覆盖发送副本；每个槽携带相同的本节点STI与感知类型。
-  for (uint32_t offset = 0; offset < perception_slot_count_; ++offset)
-    {
-      slot_tag& tag = tags[perception_slot_num_ + offset];
+      // 已有自身占用不重置，保留合并得到的计数和状态。
+      if (tag.sti == global_sti && tag.busy == SLOT_1HOP &&
+          tag.resource_demand_type == RESOURCE_DEMAND_PERCEPTION)
+        {
+          continue;
+        }
       tag = slot_tag ();
       tag.busy = SLOT_1HOP;
       tag.sti = global_sti;
@@ -1140,8 +1450,7 @@ TdmaSatmac::IsSlotAvailableForLocalPerception (int slot) const
           // Strict mode: preserve the original behavior.  A perception slot
           // learned from any other node is not reusable.
           return IsLocalPerceptionResourceSlot (slot) &&
-                 (tag.busy == SLOT_FREE ||
-                  (tag.sti == global_sti && tag.busy != SLOT_COLLISION)) &&
+                 (tag.sti == global_sti && tag.busy == SLOT_1HOP) &&
                  !tag.locker;
         }
 
@@ -1159,8 +1468,7 @@ TdmaSatmac::IsSlotAvailableForLocalPerception (int slot) const
         }
 
       return IsLocalPerceptionResourceSlot (slot) &&
-             (tag.busy == SLOT_FREE ||
-                  (tag.sti == global_sti && tag.busy != SLOT_COLLISION));
+             (tag.sti == global_sti && tag.busy == SLOT_1HOP);
     }
 
   if (tag.busy != SLOT_FREE || tag.locker)
@@ -1259,14 +1567,29 @@ TdmaSatmac::IsPerceptionBlockAvailable (int start, uint32_t requiredSlots) const
 int
 TdmaSatmac::SelectFixedGroupPerceptionBlock (uint32_t requiredSlots) const
 {
-  // 仅查询候选，不修改FI或分配状态；
+  return SelectFixedGroupPerceptionBlockInRange (requiredSlots, m_frame_len);
+}
+
+int
+TdmaSatmac::SelectFrontHalfPerceptionBlock (uint32_t requiredSlots) const
+{
+  return SelectFixedGroupPerceptionBlockInRange (requiredSlots, m_frame_len / 2);
+}
+
+int
+TdmaSatmac::SelectFixedGroupPerceptionBlockInRange (uint32_t requiredSlots,
+                                                   int endSlotExclusive) const
+{
+  // 只搜索[0, endSlotExclusive)，不修改FI、旧资源或申请状态。
+  // 五槽组仍从槽0对齐；搜索范围尾部不足五槽的部分仅供1槽任务使用。
   if ((requiredSlots != 1 && requiredSlots != 5 && requiredSlots != 10) ||
-      m_frame_len <= 0 || slot_num_ < 0 || slot_num_ >= m_frame_len)
+      m_frame_len <= 0 || endSlotExclusive <= 0 || endSlotExclusive > m_frame_len ||
+      requiredSlots > static_cast<uint32_t> (endSlotExclusive) || slot_num_ < 0 || slot_num_ >= m_frame_len)
     {
       return -1;
     }
   const int scanStart = (slot_num_ + m_frame_len / 2) % m_frame_len;
-  const int groupCount = GetPerceptionGroupCount ();
+  const int groupCount = endSlotExclusive / PERCEPTION_GROUP_SIZE;
   std::vector<PerceptionGroupState> states;
   for (int group = 0; group < groupCount; ++group)
     {
@@ -1280,7 +1603,9 @@ TdmaSatmac::SelectFixedGroupPerceptionBlock (uint32_t requiredSlots) const
           for (int offset = 0; offset < m_frame_len; ++offset)
             {
               const int slot = (scanStart + offset) % m_frame_len;
-              const bool tail = slot >= GetPerceptionTailStartSlot ();
+              if (slot >= endSlotExclusive)
+                continue;
+              const bool tail = slot >= groupCount * PERCEPTION_GROUP_SIZE;
               const bool eligible = tier == 0 ? tail :
                 (!tail && states[slot / PERCEPTION_GROUP_SIZE] ==
                             PerceptionGroupState::PARTIAL);
@@ -1501,6 +1826,8 @@ TdmaSatmac::DeterminePerceptionResourceSlot (void)
 void
 TdmaSatmac::UpdateLocalPerceptionSlot (void)
 {
+  if (m_perceptionMoveStartSlot >= 0 && !IsPerceptionMoveValid ())
+    ClearPerceptionMove ();
   // 在清理或重选前终止失效任务，避免旧完成事件误计成功。
   if (m_perceptionExecuting && !IsActivePerceptionResourceValid ())
     {
@@ -1523,14 +1850,12 @@ TdmaSatmac::UpdateLocalPerceptionSlot (void)
   MarkLocalCommunicationResourceSlot ();
 
   // 即使队列为空也要检查整段；避免保留已冲突或缩帧越界的资源。
-  if (perception_slot_valid_ && !IsLocalPerceptionResourceValid ())
+  if (perception_slot_valid_ && !IsPerceptionAllocationValid ())
     {
-      ClearLocalPerceptionResourceMark ();
-      perception_slot_num_ = -1;
-      perception_slot_count_ = 0;
-      perception_slot_valid_ = false;
-      perception_idle_frame_count_ = 0;
+      AbandonPerceptionClaim ();
     }
+
+  RefreshPerceptionRequestFrame ();
 
   const bool hasPendingPerceptionRequest = HasPendingPerceptionRequest ();
   if (hasPendingPerceptionRequest)
@@ -1580,7 +1905,7 @@ TdmaSatmac::UpdateLocalPerceptionSlot (void)
       return;
     }
   const uint32_t requiredSlots = m_perceptionQueue.front ().requiredSlots;
-  if (IsLocalPerceptionResourceValid () &&
+  if (IsPerceptionAllocationValid () &&
       perception_slot_count_ == requiredSlots)
     {
       MarkLocalPerceptionResourceSlot ();
@@ -1592,6 +1917,10 @@ TdmaSatmac::UpdateLocalPerceptionSlot (void)
   perception_slot_count_ = 0;
   perception_slot_valid_ = false;
 
+  if (Simulator::Now () < m_perceptionRetryAt)
+    {
+      return;
+    }
   // 按固定五槽组选择；旧CSMA碎片评分函数保留，但不再从此入口调用。
   int selected = SelectFixedGroupPerceptionBlock (requiredSlots);
   if (selected < 0)
@@ -1618,17 +1947,21 @@ TdmaSatmac::UpdateLocalPerceptionSlot (void)
         }
     }
 
+  m_perceptionResourceState = PerceptionResourceState::REQUESTING;
+  m_perceptionRequestFrame = m_frame_len;
   perception_slot_num_ = selected;
   perception_slot_count_ = requiredSlots;
   perception_slot_valid_ = true;
-  MarkLocalPerceptionResourceSlot ();
+  //std::cerr << "TRACE t=" << Simulator::Now().GetMicroSeconds() << " sti=" << global_sti << " select slot=" << selected << " frame=" << m_frame_len << std::endl;
+  // 候选只保存范围；自己的BS中复查通过后才写入FI表。
 }
 
 //判断当前 slot 是不是本节点的感知 slot
 bool
 TdmaSatmac::TryExecuteLocalPerceptionSlot (void)
 {
-  if (!IsLocalPerceptionResourceValid () ||
+  if (m_perceptionResourceState != PerceptionResourceState::RESERVED ||
+      !IsLocalPerceptionResourceValid () ||
       slot_count_ != perception_slot_num_ ||
       slot_count_ == slot_num_)
     {
@@ -1641,6 +1974,8 @@ TdmaSatmac::TryExecuteLocalPerceptionSlot (void)
 void
 TdmaSatmac::DoDispose (void)
 {
+  Simulator::Cancel (m_localFeedbackEvent);
+  m_localFeedbackWindows.clear ();
   Simulator::Cancel (m_perceptionCompletionEvent);
   m_perceptionExecuting = false;
   if (slotgroupHandlerEvent.IsRunning ())
@@ -1919,6 +2254,8 @@ TdmaSatmac::GetInterFrameTimeInterval (void) const
 void TdmaSatmac::SetGlobalSti(int sti)
 {
   global_sti = sti;
+  if (m_perceptionBackoffRandom)
+    m_perceptionBackoffRandom->SetStream (1000000 + sti);
 }
 int TdmaSatmac::GetGlobalSti(void) const
 {
@@ -1927,6 +2264,11 @@ int TdmaSatmac::GetGlobalSti(void) const
 
 void TdmaSatmac::SetFrameLen(int framelen)
 {
+  if (m_frame_len != framelen)
+    {
+      ResetExpansionFeedback ();
+      ResetShrinkFeedback ();
+    }
   m_frame_len = framelen;
 }
 int TdmaSatmac::GetFrameLen(void) const
@@ -2193,6 +2535,14 @@ void TdmaSatmac::print_slot_status(void) {
 			break;
 		}
 
+		// 本地表记录的资源类型，与busy占用状态分别显示。
+		const char* resourceType = "UNKNOWN";
+		switch (fi_local[count].resource_demand_type) {
+		case RESOURCE_DEMAND_NONE: resourceType = "NONE"; break;
+		case RESOURCE_DEMAND_COMMUNICATION: resourceType = "COMM"; break;
+		case RESOURCE_DEMAND_PERCEPTION: resourceType = "PERCEPTION"; break;
+		}
+		NS_LOG_DEBUG("type:" << resourceType);
 		NS_LOG_DEBUG("c:"<< fi_local[count].count_2hop<<"/"<<fi_local[count].count_3hop<<" ");
 	}
 	NS_LOG_DEBUG("");
@@ -2463,10 +2813,35 @@ void TdmaSatmac::merge_fi(Frame_info* base, Frame_info* append, Frame_info* deci
 //	printf("I'm n%d, start merge fi from n %d\n", global_sti,append->sti);
 	// status of our BCH should be updated first.
 	for (count=0; count < m_frame_len; count++){
-		recv_tag = fi_append[count];
-		if (count == recv_fi_frame_len)
+		if (count >= recv_fi_frame_len)
 			break;
+		recv_tag = fi_append[count];
 		
+        // 此处仅处理已写入的感知声明；未通告候选不写表，不进入自身冲突分支。
+        // 空白转告不证明冲突，不能把尚未传播当失败。
+        // 明确的异主占用或本资源冲突反馈仍必须使自身资源失效。
+        if (fi_local_[count].sti == global_sti &&
+            fi_local_[count].resource_demand_type == RESOURCE_DEMAND_PERCEPTION)
+          {
+            // 与通信自身BS一致：邻居报告的异主两跳占用仅作为三跳计数，
+            // 不据此撤销本节点的感知声明；已有冲突也不会被这条信息清除。
+            if (recv_tag.sti != 0 && recv_tag.sti != global_sti &&
+                recv_tag.busy == SLOT_2HOP)
+              {
+                fi_local_[count].count_3hop += recv_tag.count_2hop;
+                continue;
+              }
+            if (fi_local_[count].busy != SLOT_COLLISION &&
+                (recv_tag.busy == SLOT_COLLISION ||
+                (recv_tag.sti != 0 && recv_tag.sti != global_sti &&
+                 recv_tag.busy == SLOT_1HOP) ||
+                (recv_tag.sti == global_sti && recv_tag.busy == SLOT_FREE)))
+              {
+                fi_local_[count].busy = SLOT_COLLISION;
+                fi_local_[count].life_time = slot_lifetime_frame_;
+              }
+            continue;
+          }
 		if (fi_local_[count].sti == global_sti ) {//我自己的时隙
 //			if (count != slot_num_ && count != slot_adj_candidate_) {
 ////				printf("I'm node %d, I recv a strange pkt..\n",global_sti);
@@ -2721,6 +3096,8 @@ void TdmaSatmac::merge_fi(Frame_info* base, Frame_info* append, Frame_info* deci
 		if (count >= m_frame_len && fi_local_[count].sti != 0) {
 			NS_LOG_DEBUG("I'm node "<<global_sti<<" I restore frame len from "<<m_frame_len<<" to "<<recv_fi_frame_len);
 			m_frame_len = recv_fi_frame_len;
+            ResetShrinkFeedback ();
+            ResetExpansionFeedback (); // 采用邻居的新帧长后，不再使用旧扩帧请求。
 		}
 	}
 	return;
@@ -2781,8 +3158,11 @@ void TdmaSatmac::synthesize_fi_list(){
 			} else if (fi_local[count].locker)
 				unlock_flag = 1;
 
-			if ((fi_local[count].sti == global_sti && (count == slot_num_ || count == slot_adj_candidate_))
-					|| fi_local[count].sti == 0)
+			if ((fi_local[count].sti == global_sti && (count == slot_num_ || count == slot_adj_candidate_ ||
+                     (IsLocalPerceptionResourceSlot (count) &&
+                      fi_local[count].busy == SLOT_1HOP &&
+                      fi_local[count].resource_demand_type == RESOURCE_DEMAND_PERCEPTION)))
+					|| (fi_local[count].sti == 0 && fi_local[count].busy == SLOT_FREE))
 				continue;
 			if (fi_local[count].life_time > 0)
 				fi_local[count].life_time--;
@@ -2875,15 +3255,16 @@ bool TdmaSatmac::adjust_is_needed(int slot_num) {
 			&& (((float)(m_frame_len - free_count_ths))/m_frame_len) <= frameadj_cut_ratio_ths_
 			&& s0_1c_num != 0)
 		return true;
-	else if(adj_ena_sg 
-			&&  (((float)(m_frame_len - free_count_ths))/m_frame_len) > adjRatio_low_sg
-			&&  (((float)(m_frame_len - free_count_ths))/m_frame_len) < adjRatio_high_sg
-			//&& this->get_available_slot_group_ratio() <= 0.5
-			&& isNeedSg)
-		{
-			isNeed_adj_Sg = 1;
-			return true;
-		}
+	// 原非周期性 CSMA 时隙组调整入口暂时停用，保留以便恢复。
+//	else if(adj_ena_sg 
+//			&&  (((float)(m_frame_len - free_count_ths))/m_frame_len) > adjRatio_low_sg
+//			&&  (((float)(m_frame_len - free_count_ths))/m_frame_len) < adjRatio_high_sg
+//			//&& this->get_available_slot_group_ratio() <= 0.5
+//			&& isNeedSg)
+//		{
+//			isNeed_adj_Sg = 1;
+//			return true;
+//		}
 	else
 		return false;
 }
@@ -2931,18 +3312,47 @@ void TdmaSatmac::adjFrameLen()
 	if (free_count_ehs <= adj_free_threshold_)
 		utilrate_ehs = 1;
 
-	if (utilrate_ehs >= frameadj_exp_ratio_ && m_frame_len < adj_frame_upper_bound_)
+  // 只保护整段仍可用且会越过目标帧边界的申请；已声明资源由cutflag保护。
+  const bool wouldCutPendingPerception =
+      m_perceptionResourceState == PerceptionResourceState::REQUESTING &&
+      !m_perceptionClaimPrepared &&
+      IsPerceptionAllocationValid () &&
+      static_cast<uint64_t> (perception_slot_num_) + perception_slot_count_ >
+          static_cast<uint64_t> (m_frame_len / 2);
+
+  const bool originalShrink =
+      utilrate_ths <= frameadj_cut_ratio_ths_ &&
+      utilrate_ehs <= frameadj_cut_ratio_ehs_;
+  const bool feedbackShrink =
+      m_feedbackShrinkPending && utilrate_ths <= 0.5 && utilrate_ehs <= 0.8;
+
+	// 保留原占用率扩帧；新增本节点服务反馈分支
+	const int previousFrameLength = m_frame_len;
+	if ((utilrate_ehs >= frameadj_exp_ratio_ || m_feedbackExpandPending) &&
+	    m_frame_len < adj_frame_upper_bound_)
 	{
 		m_frame_len *= 2;
 	}
 	else if (cutflag
-			&& utilrate_ths <= frameadj_cut_ratio_ths_
-			&& utilrate_ehs <= frameadj_cut_ratio_ehs_
+            && !wouldCutPendingPerception
+            && (originalShrink || feedbackShrink)
 			&& m_frame_len > adj_frame_lower_bound_
 			&& !slotGroupUsed)
 	{
 		m_frame_len /= 2;
 	}
+
+	if (m_frame_len != previousFrameLength) {
+    //std::cerr << "TRACE t=" << Simulator::Now().GetMicroSeconds() << " sti=" << global_sti << " frame " << previousFrameLength << "->" << m_frame_len << " free=" << free_count_ehs << " feedback=" << m_feedbackExpandPending << std::endl;
+		ResetExpansionFeedback ();
+        ResetShrinkFeedback ();
+ }
+  else if ((originalShrink || feedbackShrink) && !slotGroupUsed)
+    {
+      // 调用来自正常BS流程中“未选择BS迁移候选”的分支。
+      // Begin内部检查帧长下限、工作状态、旧块有效性和是否已有迁移。
+      BeginPerceptionMove ();
+    }
 
 	switch (m_frame_len) {
 	case 16:
@@ -2981,7 +3391,124 @@ TdmaSatmac::CalculateTxTime (Ptr<const Packet> packet, const WifiMacHeader& hdr)
   return CalculateTxTime (packet);
 }
 
+const char*
+TdmaSatmac::GetPerceptionResourceStateName () const
+{
+  switch (m_perceptionResourceState)
+    {
+    case PerceptionResourceState::REQUESTING: return "requesting";
+    case PerceptionResourceState::RESERVED: return "reserved";
+    default: return "none";
+    }
+}
+
+void
+TdmaSatmac::BackoffPerceptionRequest ()
+{
+  if (!m_perceptionBackoffRandom)
+    {
+      m_perceptionBackoffRandom = CreateObject<UniformRandomVariable> ();
+      m_perceptionBackoffRandom->SetStream (1000000 + global_sti);
+    }
+  m_perceptionRetryAt = Simulator::Now () +
+      GetSlotTime () * m_frame_len * m_perceptionBackoffRandom->GetInteger (1, 3);
+}
+
+bool
+TdmaSatmac::IsPerceptionAllocationValid () const
+{
+  if (!perception_slot_valid_)
+    return false;
+  if (m_perceptionResourceState == PerceptionResourceState::REQUESTING &&
+      !m_perceptionClaimPrepared)
+    return IsPerceptionBlockAvailable (perception_slot_num_, perception_slot_count_);
+  return IsLocalPerceptionResourceValid ();
+}
+
+void
+TdmaSatmac::AbandonPerceptionClaim ()
+{
+  //std::cerr << "TRACE t=" << Simulator::Now().GetMicroSeconds() << " sti=" << global_sti << " abandon slot=" << perception_slot_num_ << " frame=" << m_frame_len << std::endl;
+  // 未写入声明的候选让步，不属于已声明资源冲突，可直接重新选块
+  if (m_perceptionResourceState == PerceptionResourceState::REQUESTING &&
+      !m_perceptionClaimPrepared && !m_perceptionAdvertised)
+    m_perceptionRetryAt = Simulator::Now ();
+  else
+    BackoffPerceptionRequest ();
+  ClearLocalPerceptionResourceMark ();
+  perception_slot_num_ = -1;
+  perception_slot_count_ = 0;
+  perception_slot_valid_ = false;
+  perception_idle_frame_count_ = 0;
+}
+
+void
+TdmaSatmac::RefreshPerceptionRequestFrame ()
+{
+  // 帧长变化只更新报文版本；有效申请保留首次通告和确认进度。
+  if (m_perceptionResourceState != PerceptionResourceState::REQUESTING ||
+      m_frame_len == m_perceptionRequestFrame || !IsPerceptionAllocationValid ())
+    return;
+  m_perceptionRequestFrame = m_frame_len;
+  ++m_perceptionGeneration; // 拦截仍在等待发送的旧FI，不清除当前占用。
+}
+
+void
+TdmaSatmac::PreparePerceptionClaim ()
+{
+  // 此处已合并FI并完成本次BS调整。
+  if (m_perceptionResourceState != PerceptionResourceState::REQUESTING)
+    return;
+  if (node_state_ != NODE_WORK_FI && node_state_ != NODE_WORK_ADJ)
+    {
+      AbandonPerceptionClaim ();
+      return;
+    }
+  if (!IsPerceptionAllocationValid ())
+    {
+      const bool unannouncedCandidate = !m_perceptionClaimPrepared && !m_perceptionAdvertised;
+      AbandonPerceptionClaim ();
+      if (!unannouncedCandidate)
+        return;
+      // 此处已合并邻居FI：在当前BS最多重选一次，成功则用本次FI声明。
+      UpdateLocalPerceptionSlot ();
+      if (m_perceptionResourceState != PerceptionResourceState::REQUESTING ||
+          !IsPerceptionAllocationValid ())
+        return;
+    }
+  // 本次BS可能刚调整帧长，必须在已声明的提前返回之前同步。
+  RefreshPerceptionRequestFrame ();
+  if (m_perceptionClaimPrepared)
+    return;
+  m_perceptionClaimPrepared = true;
+  MarkLocalPerceptionResourceSlot ();
+}
+
+void
+TdmaSatmac::CheckPerceptionAdmission ()
+{
+  // 调用点位于自己的BS、FI合并之后；只能在首次通告之后的另一个时隙确认。
+  // 按绝对时隙比较，避免同一BS内重复调用提前确认，也不因扩帧重新等待一帧。
+  if (m_perceptionResourceState == PerceptionResourceState::REQUESTING &&
+      m_perceptionAdvertised && m_frame_len == m_perceptionRequestFrame &&
+      (node_state_ == NODE_WORK_FI || node_state_ == NODE_WORK_ADJ) &&
+      IsLocalPerceptionResourceValid () &&
+      Simulator::Now ().GetTimeStep () / GetSlotTime ().GetTimeStep () >
+          m_perceptionAdvertisedAt.GetTimeStep () / GetSlotTime ().GetTimeStep ())
+    {
+      //std::cerr << "TRACE t=" << Simulator::Now().GetMicroSeconds() << " sti=" << global_sti << " confirm slot=" << perception_slot_num_ << " frame=" << m_frame_len << std::endl;
+      m_perceptionResourceState = PerceptionResourceState::RESERVED;
+    }
+}
+
 void TdmaSatmac::generate_send_FI_packet(){
+  PreparePerceptionClaim ();
+  CheckPerceptionAdmission ();
+  CheckPerceptionMoveAdmission ();
+  PreparePerceptionMove ();
+  const uint64_t perceptionGeneration = m_perceptionGeneration;
+  const int perceptionFrame = m_frame_len;
+  const bool perceptionClaim = m_perceptionClaimPrepared;
 	g_generateSendFiPacketCount++;
 #ifdef PRINT_SLOT_STATUS
 
@@ -2998,10 +3525,9 @@ void TdmaSatmac::generate_send_FI_packet(){
 //	}
 #endif
 	slot_tag *fi_local_= this->collected_fi_->slot_describe;
-	std::vector<slot_tag> fi_transmit_tags (fi_local_, fi_local_ + m_frame_len);
-	OverlayLocalPerceptionResource (fi_transmit_tags);
 	Ptr<Packet> p = Create<Packet> ();
-	satmac::FiHeader fihdr(m_frame_len, global_sti, fi_transmit_tags.data ());
+	// FiHeader构造时即编码到自身缓冲区，不修改也不持有本地表指针。
+	satmac::FiHeader fihdr(m_frame_len, global_sti, fi_local_);
 	for (int i = 0; i < m_frame_len; ++i)
 	  {
 	    if (fi_local_[i].sti == global_sti)
@@ -3051,11 +3577,11 @@ void TdmaSatmac::generate_send_FI_packet(){
 	if (!m_wifiDownCallback.IsNull ())
 	{
 		m_lastpktUsedTime = packetTransmissionTime.GetMicroSeconds ();
-		SendFiDown (p, wifihdr);
+		SendFiDown (p, wifihdr, perceptionGeneration, perceptionFrame, perceptionClaim);
 	}
 	else
 	{
-		Simulator::Schedule (packetTransmissionTime, &TdmaSatmac::SendFiDown, this, p, wifihdr);
+		Simulator::Schedule (packetTransmissionTime, &TdmaSatmac::SendFiDown, this, p, wifihdr, perceptionGeneration, perceptionFrame, perceptionClaim);
 	}
 
 	send_fi_count_++;
@@ -3097,8 +3623,18 @@ void TdmaSatmac::WaitWifiState()
 
 
 void
-TdmaSatmac::SendFiDown (Ptr<Packet> packet, WifiMacHeader header)
+TdmaSatmac::SendFiDown (Ptr<Packet> packet, WifiMacHeader header,
+                        uint64_t perceptionGeneration, int perceptionFrame, bool perceptionClaim)
 {
+  if (m_perceptionMoveStartSlot >= 0 && !IsPerceptionMoveValid ())
+    ClearPerceptionMove ();
+  // 延迟发送期间候选可能已被撤销，不能把旧占用声明重新广播出去。
+  if (perceptionClaim && (perceptionGeneration != m_perceptionGeneration ||
+      perceptionFrame != m_frame_len || !IsLocalPerceptionResourceValid ()))
+    {
+      NotifyTxDrop (packet);
+      return;
+    }
   bool transmitted = true;
   if (!m_wifiDownCallback.IsNull ())
     {
@@ -3111,11 +3647,32 @@ TdmaSatmac::SendFiDown (Ptr<Packet> packet, WifiMacHeader header)
 
   if (!transmitted)
     {
+      if (m_perceptionMovePrepared && !m_perceptionMoveAdvertised)
+        ClearPerceptionMove ();
+      if (perceptionClaim && perceptionGeneration == m_perceptionGeneration &&
+          m_perceptionResourceState == PerceptionResourceState::REQUESTING &&
+          !m_perceptionAdvertised)
+        AbandonPerceptionClaim ();
       NS_LOG_WARN ("TDMA FI transmission was rejected by the Wi-Fi MAC");
       NotifyTxDrop (packet);
       return;
     }
 
+  if (m_perceptionMovePrepared && !m_perceptionMoveAdvertised &&
+      perceptionClaim && perceptionGeneration == m_perceptionGeneration &&
+      perceptionFrame == m_frame_len && IsPerceptionMoveValid ())
+    {
+      m_perceptionMoveAdvertised = true;
+      m_perceptionMoveAdvertisedAt = Simulator::Now ();
+    }
+  // 仅当前申请对应的FI被发送接口接受，才开始反馈等待。
+  if (m_perceptionResourceState == PerceptionResourceState::REQUESTING &&
+      perceptionClaim && !m_perceptionAdvertised && perceptionGeneration == m_perceptionGeneration &&
+      perceptionFrame == m_perceptionRequestFrame && IsLocalPerceptionResourceValid ())
+    {
+      m_perceptionAdvertised = true;
+      m_perceptionAdvertisedAt = Simulator::Now ();
+    }
   NotifyTx (packet);
   switch (this->node_state_)
     {
@@ -3615,31 +4172,19 @@ TdmaSatmac::slotHandler ()
 		  {
 			  continuous_work_fi_ ++;
 			  continuous_work_fi_max_ = (continuous_work_fi_max_ > continuous_work_fi_)?continuous_work_fi_max_:continuous_work_fi_;
-			  if (adjust_is_needed(slot_num_)) 
-			  {
-				if(isNeed_adj_Sg)
-				{
-					int result = adj_BCH_Sg();
-					if(result != -1)
-					{
-						slot_adj_candidate_ = result;
-						isNeed_adj_Sg = 0;
-						// std::cout<<"I am node "<<this->getNodePtr()->GetId()<<" i adj BCH for sg to "<<slot_adj_candidate_
-						// 					<<" slot_num_ = "<<slot_num_<<" Time: "<<Simulator::Now().GetMicroSeconds()
-						// 					<<" available_slot_group_ratio: "<<get_available_slot_group_ratio()<<std::endl;
-						// slot_tag *fi_local_= this->collected_fi_->slot_describe;
-						// for(int i = 0;i < m_frame_len; i++)
-						// {
-						// 	std::cout<<"slot "<<i<<" node "<<fi_local_[i].sti-1<<std::endl;
-						// }
-					}
-				}
-				else
-				{
-				  slot_adj_candidate_ = determine_BCH(1);
-				}
-				  NS_LOG_DEBUG("I'm node "<<global_sti<<", in slot "<<slot_count_<<", NODE_WORK_FI ADJ is needed! choose: "<<slot_adj_candidate_);
-				  if (slot_adj_candidate_ >= 0) {
+              // 原有通信调整优先；否则尝试腾出完整的五槽感知组。
+              // 局部候选每次重新初始化，避免失败后沿用旧候选。
+              int candidate = -1;
+              if (adjust_is_needed(slot_num_))
+                candidate = determine_BCH(1);
+              else
+                candidate = adj_BCH_PerceptionSg();
+
+              if (candidate >= 0)
+                {
+                  slot_adj_candidate_ = candidate;
+                  NS_LOG_DEBUG("I'm node " << global_sti
+                               << ", BS adjustment candidate: " << candidate);
 					  if (adj_single_slot_ena_) {
 						  node_state_ = NODE_WORK_FI;
 						  adj_count_success_++;
@@ -3668,7 +4213,6 @@ TdmaSatmac::slotHandler ()
 							  fi_collection[slot_adj_candidate_].psf = 0;
 							  fi_collection[slot_adj_candidate_].resource_demand_type = RESOURCE_DEMAND_COMMUNICATION;
 						  }
-				  }
 			  } else
 				  adjFrameLen();
 			  generate_send_FI_packet();
@@ -4317,6 +4861,75 @@ double TdmaSatmac::get_available_slot_group_ratio()
 }
 
 
+// 面向固定五槽感知组的BS整理：仅选择候选，由 NODE_WORK_FI 接入原有 BS 调整流程。
+int
+TdmaSatmac::adj_BCH_PerceptionSg()
+{
+  //const int groupSize = PERCEPTION_GROUP_SIZE;
+  const int groupSize = 5;
+  const int groupCount = m_frame_len / groupSize;
+  if (collected_fi_ == nullptr || collected_fi_->slot_describe == nullptr ||
+      collected_fi_->frame_len < m_frame_len || slot_num_ < 0 ||
+      slot_num_ >= groupCount * groupSize)
+    {
+      return -1; // 帧尾不足五槽的部分不作为源组。
+    }
+
+  const slot_tag* fi = collected_fi_->slot_describe;
+  if (fi[slot_num_].sti != global_sti || fi[slot_num_].busy != SLOT_1HOP)
+    {
+      return -1;
+    }
+  const int currentGroup = slot_num_ / groupSize;
+  int currentFreeCount = 0;
+  for (int slot = currentGroup * groupSize;
+       slot < (currentGroup + 1) * groupSize; ++slot)
+    {
+      if (fi[slot].busy == SLOT_FREE)
+        ++currentFreeCount;
+    }
+  if (currentFreeCount < 4)
+    return -1;
+
+  // 目标组至多四槽空闲；排除源组和全空组，允许四槽空闲组。
+  std::vector<std::pair<int, int>> candidates;
+  for (int group = 0; group < groupCount; ++group)
+    {
+      if (group == currentGroup)
+        continue;
+      const int begin = group * groupSize;
+      const int end = begin + groupSize;
+      int freeCount = 0;
+      for (int slot = begin; slot < end; ++slot)
+        {
+          if (fi[slot].busy == SLOT_FREE)
+            ++freeCount;
+        }
+      if (freeCount > 4)
+        continue;
+      for (int slot = begin; slot < end; ++slot)
+        {
+          // 组内计数只看FREE；实际BS候选仍排除锁定槽和已有调整候选。
+          if (fi[slot].busy == SLOT_FREE && !fi[slot].locker &&
+              slot != slot_adj_candidate_)
+            candidates.emplace_back(slot, fi[slot].count_3hop);
+        }
+    }
+  if (candidates.empty())
+    return -1;
+
+  std::sort(candidates.begin(), candidates.end(),
+            [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+              return a.second < b.second;
+            });
+  const int topCount = std::min(10, static_cast<int>(candidates.size()));
+  NS_ASSERT(m_uniformRandomVariable != nullptr);
+  // 从前最多十个候选中随机选一个。
+  const int selected = m_uniformRandomVariable->GetInteger(0, topCount - 1);
+  return candidates[selected].first;
+}
+
+// 原非周期性 CSMA 时隙组的 BS 整理函数：当前不调用
 int TdmaSatmac::adj_BCH_Sg() 
 {
     slot_tag *fi_local_ = this->collected_fi_->slot_describe;  

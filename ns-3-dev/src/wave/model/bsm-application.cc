@@ -305,10 +305,15 @@ void BsmApplication::StartApplication () // Called at time specified by Start
 //感知需求
   if (m_enablePerceptionDemand)
     {
-      Simulator::ScheduleWithContext (m_tdmaSocket->GetNode ()->GetId (),
-                                      m_perceptionFirstDelay,
-                                      &BsmApplication::GeneratePerceptionDemand,
-                                      this);
+      // 只在启动时抽取一次[0,30ms)相位；后续保持固定周期，不逐次抖动。
+      NS_ASSERT (m_perceptionPhaseRv);
+      const Time phase = Seconds (m_perceptionPhaseRv->GetValue (0.0, 0.030));
+      const Time firstDelay = m_perceptionFirstDelay + phase;
+      if (Simulator::Now () + firstDelay < m_TotalSimTime)
+        Simulator::ScheduleWithContext (m_tdmaSocket->GetNode ()->GetId (),
+                                        firstDelay,
+                                        &BsmApplication::GeneratePerceptionDemand,
+                                        this);
     }
 }
 
@@ -341,6 +346,7 @@ BsmApplication::Setup (Ipv4InterfaceContainer & i,
 {
   NS_LOG_FUNCTION (this);
 
+  m_perceptionPhaseRv = CreateObject<UniformRandomVariable> ();
   m_unirv = CreateObject<UniformRandomVariable> ();
   m_aperiodicIntervalRv = CreateObject<ExponentialRandomVariable> ();
   m_aperiodicPacketSizeRv = CreateObject<UniformRandomVariable> ();
@@ -767,6 +773,10 @@ BsmApplication::AssignStreams (int64_t streamIndex)
   NS_ASSERT (m_unirv);  // should be set by Setup() prevoiusly
   NS_ASSERT (m_aperiodicIntervalRv);
   NS_ASSERT (m_aperiodicPacketSizeRv);
+  NS_ASSERT (m_perceptionPhaseRv);
+  // 独立随机流，不消耗周期通信或非周期业务原有的随机序列。
+  m_perceptionPhaseRv->SetStream (
+    streamIndex + 3 * static_cast<int64_t> (m_adhocTxInterfaces->GetN ()));
   m_unirv->SetStream (streamIndex);
   // Keep the pre-existing periodic stream sequence (0..N-1) unchanged and
   // place the new aperiodic streams in the following non-overlapping block.
